@@ -102,6 +102,10 @@ _wait_for_singbox_ready() {
     if [[ "$FAIL_HEALTH" == true ]]; then FAIL_HEALTH=false; return 1; fi
     [[ "${RUNNING[vless-singbox]}" == true ]]
 }
+_wait_for_xray_ready() {
+    if [[ "$FAIL_HEALTH" == true ]]; then FAIL_HEALTH=false; return 1; fi
+    [[ "${RUNNING[vless-reality]}" == true ]]
+}
 definition=$(declare -f generate_singbox_config)
 eval "${definition/generate_singbox_config/generate_singbox_config_real}"
 generate_singbox_config() {
@@ -138,11 +142,11 @@ for core in xray singbox; do
         ! rg -q '^restart vless-singbox$' "$TMP/events"
     fi
     for failure in generate restart health; do
-        [[ "$core" != xray || "$failure" != health ]] || continue
         prepare_transaction
         case "$failure" in generate) FAIL_GENERATE=true ;; restart) FAIL_RESTART=true ;; health) FAIL_HEALTH=true ;; esac
         if _apply_routing_rule_order "$core" 7 1 >"$TMP/failure-output" 2>&1; then exit 1; fi
-        cmp "$DB_FILE" "$TMP/original-db.json"
+        diff -u <(jq -S 'del(.meta.updated) | if .meta == {} then del(.meta) else . end' "$TMP/original-db.json") \
+                <(jq -S 'del(.meta.updated) | if .meta == {} then del(.meta) else . end' "$DB_FILE")
         cmp "$CFG/config.json" "$TMP/original-xray.json"
         cmp "$CFG/singbox.json" "$TMP/original-singbox.json"
         [[ "${RUNNING[vless-reality]}" == true && "${RUNNING[vless-singbox]}" == true ]]
@@ -155,6 +159,21 @@ for core in xray singbox; do
     [[ "${RUNNING[vless-reality]}" == false && "${RUNNING[vless-singbox]}" == false ]]
 done
 printf '%s\n' 'ok - generated route order, sniff preservation, selected-core-only reload, failed generation/restart/health rollback and stopped services'
+
+(
+    prepare_transaction
+    _reload_ai_routing_core() {
+        # Another process commits traffic and adjusts the other core before this reload fails.
+        bash -c 'source "$1"; _db_apply ".meta.traffic_fixture = 37" &&
+            db_move_routing_rule xray 7 1' _ "$ROOT/vless-server.sh" || exit 1
+        return 1
+    }
+    if _apply_routing_rule_order singbox 7 1; then exit 1; fi
+    jq -e '.meta.traffic_fixture == 37 and
+        all(.routing_rules[]; .routing_priority.singbox == null) and
+        any(.routing_rules[]; .id == "all" and .routing_priority.xray == 0)' "$DB_FILE" >/dev/null
+)
+printf '%s\n' 'ok - failed sorting preserves concurrent traffic and other-core priorities'
 
 (
     fixture

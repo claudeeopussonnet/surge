@@ -7,8 +7,8 @@ umask 077
 # 关联数组、大小写转换和动态文件描述符要求 Bash 4.1+。
 if (( BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 1) )); then
     if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
-        echo "用法: $0 [选项]"
-        echo "选项: --update-dev, --sync-traffic, --show-traffic, --tg-bot-poll, --check-expire, --setup-expire-cron, --help"
+        echo "用法: $0 [命令或选项]"
+        echo "命令和选项: update, --update-dev, --sync-traffic, --show-traffic, --tg-bot-poll, --check-expire, --setup-expire-cron, --help"
         echo "运行功能需要 Bash 4.1 或更高版本。"
         if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
             return 0
@@ -22,7 +22,7 @@ if (( BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 1) ))
     exit 1
 fi
 #═══════════════════════════════════════════════════════════════════════════════
-#  多协议代理一键部署脚本 v3.5.27 [服务端]
+#  多协议代理一键部署脚本 v3.5.28 [服务端]
 #  
 #  架构升级:
 #    • Xray 核心: 处理 TCP/TLS 协议 (VLESS/VMess/Trojan/SOCKS/SS2022)
@@ -41,7 +41,7 @@ fi
 #  作者地址:https://docs.vaiox.de/
 #═══════════════════════════════════════════════════════════════════════════════
 
-readonly VERSION="3.5.27"
+readonly VERSION="3.5.28"
 readonly AUTHOR="Zyx0rx"
 readonly REPO_URL="https://github.com/mikuuu3981/surge"
 readonly SCRIPT_REPO="mikuuu3981/surge"
@@ -85,10 +85,6 @@ readonly LATENCY_PARALLEL="${LATENCY_PARALLEL:-4}"
 readonly LATENCY_PROBES="${LATENCY_PROBES:-3}"
 readonly LATENCY_MAX_ATTEMPTS="${LATENCY_MAX_ATTEMPTS:-0}"
 readonly SUBSCRIPTION_MAX_BYTES=10485760
-
-# IP 缓存变量
-_CACHED_IPV4=""
-_CACHED_IPV6=""
 
 # 兼容精简 Alpine：BusyBox 镜像可能没有 pgrep，但通常提供 pidof。
 # 最后一层直接检查 /proc，避免服务已经启动却被误判为“进程未运行”。
@@ -258,7 +254,10 @@ _db_apply() { # _db_apply [jq args...] 'filter'
     final=$(mktemp "${DB_FILE}.final.XXXXXX") || { rm -f "$tmp"; _db_lock_release; return 1; }
     now=$(date '+%Y-%m-%dT%H:%M:%S%z' 2>/dev/null || date '+%Y-%m-%dT%H:%M:%S')
     if jq "$@" "$DB_FILE" >"$tmp" 2>/dev/null &&
-       jq --arg t "$now" '.meta.updated=$t' "$tmp" >"$final" 2>/dev/null &&
+       jq -s -e --arg t "$now" '
+           if length == 1 and (.[0] | type) == "object" then .[0] | .meta.updated = $t
+           else error("expected one database object") end
+       ' "$tmp" >"$final" 2>/dev/null &&
        chmod 600 "$final" && mv "$final" "$DB_FILE"; then
         rm -f "$tmp"
         _db_lock_release
@@ -1767,7 +1766,7 @@ db_get_users_stats() {
             # 多端口数组
             $cfg[] | . as $port_cfg |
             if (.users | length) > 0 then
-                .users[] | "\(.name)|\(.uuid)|\(.used // 0)|\(.quota // 0)|\(.enabled // true)|\($port_cfg.port)|\(.routing // "")|\(.expire_date // "")"
+                .users[] | "\(.name)|\(.uuid)|\(.used // 0)|\(.quota // 0)|\(.enabled != false)|\($port_cfg.port)|\(.routing // "")|\(.expire_date // "")"
             elif (.uuid != null or .password != null or .username != null) then
                 # 无 users 数组，生成默认用户（与 Xray email 格式一致使用 "default"）
                 "default|\(.uuid // .password // .username)|0|0|true|\(.port)||"
@@ -1777,7 +1776,7 @@ db_get_users_stats() {
         else
             # 单端口对象
             if ($cfg.users | length) > 0 then
-                $cfg.users[] | "\(.name)|\(.uuid)|\(.used // 0)|\(.quota // 0)|\(.enabled // true)|\($cfg.port)|\(.routing // "")|\(.expire_date // "")"
+                $cfg.users[] | "\(.name)|\(.uuid)|\(.used // 0)|\(.quota // 0)|\(.enabled != false)|\($cfg.port)|\(.routing // "")|\(.expire_date // "")"
             elif ($cfg.uuid != null or $cfg.password != null or $cfg.username != null) then
                 "default|\($cfg.uuid // $cfg.password // $cfg.username)|0|0|true|\($cfg.port)||"
             else
@@ -1851,27 +1850,9 @@ db_migrate_to_multiuser() {
 # 参数: silent - 如果设置则不输出成功信息
 rebuild_and_reload_xray() {
     local silent="${1:-}"
-    
-    # 重新生成 Xray 配置
-    if generate_xray_config 2>/dev/null; then
-        # 检查 Xray 服务是否在运行
-        if svc status vless-reality 2>/dev/null; then
-            # 重启服务确保配置生效 (reload 可能不可靠)
-            if svc restart vless-reality 2>/dev/null; then
-                [[ -z "$silent" ]] && _ok "配置已更新并重载"
-                return 0
-            else
-                [[ -z "$silent" ]] && _err "配置已更新，但服务重启失败"
-                return 1
-            fi
-        else
-            [[ -z "$silent" ]] && _ok "配置已更新"
-            return 0
-        fi
-    else
-        [[ -z "$silent" ]] && _err "配置重建失败"
-        return 1
-    fi
+    _apply_xray_config || return 1
+    [[ -n "$silent" ]] || _ok "Xray 配置已更新"
+    return 0
 }
 
 # 用户变更后重建 Sing-box 配置并重载服务
@@ -1879,27 +1860,9 @@ rebuild_and_reload_xray() {
 # 参数: silent - 如果设置则不输出成功信息
 rebuild_and_reload_singbox() {
     local silent="${1:-}"
-    
-    # 重新生成 Sing-box 配置
-    if generate_singbox_config; then
-        # 检查 Sing-box 服务是否在运行
-        if svc status vless-singbox 2>/dev/null; then
-            # 重载服务
-            if svc restart vless-singbox 2>/dev/null; then
-                [[ -z "$silent" ]] && _ok "Sing-box 配置已更新并重载"
-                return 0
-            else
-                [[ -z "$silent" ]] && _warn "配置已更新，服务重载失败"
-                return 1
-            fi
-        else
-            [[ -z "$silent" ]] && _ok "Sing-box 配置已更新"
-            return 0
-        fi
-    else
-        [[ -z "$silent" ]] && _err "Sing-box 配置重建失败"
-        return 1
-    fi
+    _regenerate_singbox_routing_config || return 1
+    [[ -n "$silent" ]] || _ok "Sing-box 配置已更新"
+    return 0
 }
 
 
@@ -1967,8 +1930,9 @@ init_tg_config() {
 # 获取 TG 模板里的服务器显示文本
 get_tg_server_display() {
     local server_name=$(tg_get_config "server_name")
-    local server_ip=$(get_ipv4)
-    [[ -z "$server_ip" ]] && server_ip=$(get_ipv6)
+    local server_ip
+    get_ipv4 server_ip
+    [[ -n "$server_ip" ]] || get_ipv6 server_ip
     [[ -z "$server_ip" ]] && server_ip=$(hostname 2>/dev/null || echo "unknown")
 
     if [[ -n "$server_name" ]]; then
@@ -2499,10 +2463,17 @@ singbox_stats_available() {
 # 确保 Sing-box 协议的默认用户落入 users[]，便于统计 / 限额 / 到期统一处理
 _ensure_singbox_default_users() {
     [[ ! -f "$DB_FILE" ]] && return 0
-    local today
+    local today candidate acquired=false result=0
     today=$(date +%F)
-
-    python3 - "$DB_FILE" "$today" <<'PY'
+    if [[ -z "${DB_LOCK_FD:-}" && "${DB_LOCK_DIR_HELD:-false}" != true ]]; then
+        _db_lock_acquire || return 1
+        acquired=true
+    fi
+    if ! candidate=$(mktemp "$CFG/.db-users.XXXXXX"); then
+        [[ "$acquired" != true ]] || _db_lock_release
+        return 1
+    fi
+    python3 - "$DB_FILE" "$today" >"$candidate" <<'PY' || result=1
 import json, sys
 from pathlib import Path
 
@@ -2583,8 +2554,14 @@ for proto in ('hy2', 'tuic', 'anytls', 'vless-singbox'):
 
 if changed[0]:
     data['singbox'] = singbox
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=2))
+    print(json.dumps(data, ensure_ascii=False, indent=2))
 PY
+    if (( result == 0 )) && [[ -s "$candidate" ]]; then
+        mv -f "$candidate" "$DB_FILE" || result=1
+    fi
+    rm -f "$candidate"
+    [[ "$acquired" != true ]] || _db_lock_release
+    return "$result"
 }
 
 # 生成 Sing-box 用户的内部统计键，避免不同协议同名用户（如 default）互相撞统计
@@ -2663,198 +2640,216 @@ mark_traffic_sync_result() {
         '.meta.last_traffic_sync_attempt = $t |
          .meta.last_traffic_sync_status = $s |
          .meta.last_traffic_sync_updates = $n |
-         if $s == "ok" then .meta.last_traffic_sync = $t else . end' || true
+         if $s == "ok" then .meta.last_traffic_sync = $t else . end'
 }
 
-# 同步实现。外层 sync_all_user_traffic() 负责加锁，避免 cron 与 TG 查询同时
-# 使用 -reset 读取核心计数器而造成流量遗漏。
-_sync_all_user_traffic_unlocked() {
-    local reset="${1:-true}"  # 默认重置计数器
-    
-    [[ ! -f "$DB_FILE" ]] && return 1
-    _ensure_singbox_default_users
-    
-    # 月重置（仅重置数据库累计值，不影响实时计数器）
-    check_monthly_traffic_reset
-    
-    # 检查是否需要发送每日报告
-    check_daily_report
-
-    local has_xray=false
-    local has_singbox=false
-    _pgrep xray && has_xray=true
-    _pgrep sing-box && has_singbox=true
-
-    if [[ "$has_xray" == "false" && "$has_singbox" == "false" ]]; then
-        mark_traffic_sync_result "no_core" 0
-        return 0
-    fi
-    
-    # 使用临时文件存储 API 结果，避免内存问题
-    local tmp_stats
-    tmp_stats=$(mktemp) || { mark_traffic_sync_result "temp_error" 0; return 1; }
-    : > "$tmp_stats"
-    
-    # 一次性获取所有流量统计（带重置选项）
-    local reset_flag=""
-    [[ "$reset" == "true" ]] && reset_flag="-reset"
-    
-    if [[ "$has_xray" == "true" ]]; then
-        xray api statsquery --server=127.0.0.1:${XRAY_API_PORT} $reset_flag 2>/dev/null | \
-            jq -r '.stat[]? | "\(.name // .Name) \(.value // .Value // 0)"' >> "$tmp_stats" 2>/dev/null || true
-    fi
-
-    if [[ "$has_singbox" == "true" ]] && singbox_stats_available; then
-        if [[ "$reset" == "true" ]]; then
-            singbox_api_query "user>>>" reset >> "$tmp_stats" 2>/dev/null || true
+# 已读取的计数器保存在配置目录。批次 ID 和计数在同一次数据库写入中提交，
+# 即使提交后清理失败，重试也不会重复累计。
+_commit_traffic_batch() {
+    local batch="$1" batch_id="${1##*/}"
+    _db_apply --arg batch "$batch_id" --rawfile xray "$batch/xray" --rawfile singbox "$batch/singbox" '
+        def counters:
+            reduce (.[] | .name |= (. // "") |
+                {key: (.name | capture("^user>>>(?<key>.+)>>>traffic>>>(uplink|downlink)$").key),
+                 bytes: (.value | tonumber)}) as $row ({};
+                if $row.bytes > 0 then .[$row.key] += $row.bytes else . end);
+        def user_rows($core):
+            (.[$core] // {} | to_entries[]) as $protocol |
+            select($core == "xray" or (["hy2", "tuic", "anytls", "vless-singbox"] | index($protocol.key))) |
+            (if ($protocol.value | type) == "array" then
+                 ($protocol.value | keys[]) as $i | [$core, $protocol.key, $i]
+             else [$core, $protocol.key] end) as $record |
+            (getpath($record).users // [] | keys[]) as $i |
+            ($record + ["users", $i]) as $path |
+            {path: $path, protocol: $protocol.key, name: (getpath($path).name), core: $core};
+        if .meta.last_traffic_batch == $batch then .
         else
-            singbox_api_query "user>>>" >> "$tmp_stats" 2>/dev/null || true
-        fi
+            (if $xray == "" then {} else $xray | fromjson end |
+                [(.stat // .Stat // [])[] | {name: (.name // .Name), value: (.value // .Value // 0)}] |
+                counters) as $xray_counts |
+            ($singbox | split("\n") |
+                map(capture("^(?<name>user>>>.+>>>traffic>>>(uplink|downlink))[[:space:]]+(?<value>[0-9]+)[[:space:]]*$")) |
+                counters) as $singbox_counts |
+            reduce (user_rows("xray"), user_rows("singbox")) as $row ({db: ., seen: {}};
+                if ($row.name | type) != "string" then .
+                else
+                    (if $row.core == "xray" then $xray_counts[$row.name + "@" + $row.protocol]
+                     else $singbox_counts[$row.protocol + "-" + $row.name] end // 0) as $bytes |
+                    if $bytes > 0 then
+                        .db |= setpath($row.path + ["used"]; ((. | getpath($row.path).used) // 0) + $bytes) |
+                        .seen[[$row.core, $row.protocol, $row.name] | tojson] = true
+                    else . end
+                end
+            ) | .db.meta.last_traffic_batch = $batch |
+            .db.meta.last_traffic_batch_updates = (.seen | length) | .db
+        end'
+}
+
+# 重试未入库的批次后，再向核心读取新的计数器。
+_replay_traffic_batch() {
+    local batch="$1" invalid=false
+    # API 被打断时可能留下截断的 JSON。隔离原始响应，仍可提交另一核心的统计。
+    if [[ -s "$batch/xray" ]] && ! jq -e -s 'length == 1 and (.[0] | type == "object")' "$batch/xray" >/dev/null 2>&1; then
+        local rejected="$CFG/.traffic-invalid.${batch##*.}.xray"
+        mv "$batch/xray" "$rejected" && : >"$batch/xray" || return 1
+        _warn "Xray 流量响应不完整，原始响应保留在 $rejected"
+        invalid=true
     fi
-    
-    [[ ! -s "$tmp_stats" ]] && { rm -f "$tmp_stats"; mark_traffic_sync_result "no_stats" 0; return 0; }
-    
-    local updated=0
-    local need_reload=false  # 标记是否需要重载 Xray 配置
-    local notify_percent=$(tg_get_config "notify_quota_percent")
+    # 在任一 API 调用前已创建两个响应文件。兼容创建目录后即中断的批次。
+    [[ -f "$batch/xray" ]] || : >"$batch/xray" || return 1
+    [[ -f "$batch/singbox" ]] || : >"$batch/singbox" || return 1
+    if ! _commit_traffic_batch "$batch"; then
+        _err "流量数据库写入失败，待重试批次保留在 $batch"
+        return 1
+    fi
+    rm -rf "$batch" || return 1
+    [[ "$invalid" == false ]] || return 2
+}
+
+_check_traffic_quotas() {
+    local users core proto name used quota enabled pending notified last_alert
+    local alert_percent percent threshold failed=false
+    local notify_percent
+    notify_percent=$(tg_get_config "notify_quota_percent") || notify_percent=""
     notify_percent=${notify_percent:-80}
-    
-    # 定义告警阈值档位（依次检查，每档只发一次）
-    local -a alert_thresholds=(80 90 95)
-    
-    # 遍历所有 Xray 协议
-    for proto in $(db_list_protocols "xray"); do
-        local users=$(db_list_users "xray" "$proto")
-        [[ -z "$users" ]] && continue
-        
-        for user in $users; do
-            local email="${user}@${proto}"
-            local uplink=$(grep -F "user>>>${email}>>>traffic>>>uplink " "$tmp_stats" 2>/dev/null | awk '{print $NF}')
-            local downlink=$(grep -F "user>>>${email}>>>traffic>>>downlink " "$tmp_stats" 2>/dev/null | awk '{print $NF}')
-            
-            uplink=${uplink:-0}
-            downlink=${downlink:-0}
-            local traffic=$((uplink + downlink))
-            
-            if [[ "$traffic" -gt 0 ]]; then
-                db_update_user_traffic "xray" "$proto" "$user" "$traffic"
-                ((updated++))
-                
-                local quota=$(db_get_user_field "xray" "$proto" "$user" "quota")
-                local used=$(db_get_user_field "xray" "$proto" "$user" "used")
-                
-                if [[ "$quota" -gt 0 ]]; then
-                    local percent=$((used * 100 / quota))
-                    if [[ "$used" -ge "$quota" ]]; then
-                        local exceeded_notified=$(db_get_user_alert_state "xray" "$proto" "$user" "quota_exceeded_notified")
-                        if [[ "$exceeded_notified" != "true" ]]; then
-                            db_set_user_enabled "xray" "$proto" "$user" "false"
-                            db_set_user_alert_state "xray" "$proto" "$user" "quota_exceeded_notified" "true"
-                            tg_send_over_quota "$user" "$proto" "$used" "$quota" "xray"
-                            need_reload=true
-                        fi
-                    elif [[ "$percent" -ge "$notify_percent" ]]; then
-                        local last_alert=$(db_get_user_alert_state "xray" "$proto" "$user" "last_alert_percent")
-                        last_alert=${last_alert:-0}
-                        local should_alert=false
-                        local current_threshold=0
-                        for threshold in "${alert_thresholds[@]}"; do
-                            if [[ "$percent" -ge "$threshold" && "$last_alert" -lt "$threshold" ]]; then
-                                should_alert=true
-                                current_threshold=$threshold
-                            fi
-                        done
-                        if [[ "$should_alert" == "true" ]]; then
-                            tg_send_quota_alert "$user" "$proto" "$used" "$quota" "$percent" "xray"
-                            db_set_user_alert_state "xray" "$proto" "$user" "last_alert_percent" "$current_threshold"
-                        fi
-                    fi
-                fi
+    users=$(jq -r '
+        [("xray", "singbox") as $core | .[$core] // {} | to_entries[] |
+            .key as $proto | select($core == "xray" or (["hy2", "tuic", "anytls", "vless-singbox"] | index($proto))) |
+            .value | (if type == "array" then .[] else . end) |
+            .users[]? | select((.name // "") != "") |
+            {core: $core, proto: $proto, user: .}] |
+        unique_by(.core, .proto, .user.name)[] |
+        select((.user.quota // 0) > 0 and (.user.used // 0) > 0) |
+        [.core, .proto, .user.name, .user.used, .user.quota, (.user.enabled != false),
+            (.user.quota_reload_pending == true), (.user.quota_exceeded_notified == true),
+            (.user.last_alert_percent // 0)] | join("|")
+    ' "$DB_FILE") || return 1
+    while IFS='|' read -r core proto name used quota enabled pending notified last_alert; do
+        [[ -n "$name" ]] || continue
+        if (( used >= quota )); then
+            [[ "$notified" == false && ( "$enabled" == true || "$pending" == true ) ]] || continue
+            if db_set_user_alert_state "$core" "$proto" "$name" quota_reload_pending true &&
+               db_set_user_enabled "$core" "$proto" "$name" false &&
+               db_set_user_alert_state "$core" "$proto" "$name" quota_exceeded_notified true; then
+                db_set_user_alert_state "$core" "$proto" "$name" quota_reload_pending false || failed=true
+                tg_send_over_quota "$name" "$proto" "$used" "$quota" "$core" || true
+            else
+                _err "用户 $name ($proto) 配额禁用或配置重载失败，将在下次同步时重试"
+                failed=true
             fi
-        done
+        elif [[ "$enabled" == true ]]; then
+            percent=$((used * 100 / quota))
+            (( percent >= notify_percent )) || continue
+            alert_percent=0
+            for threshold in 80 90 95; do
+                if (( percent >= threshold && last_alert < threshold )); then
+                    alert_percent=$threshold
+                fi
+            done
+            if (( alert_percent > 0 )); then
+                tg_send_quota_alert "$name" "$proto" "$used" "$quota" "$percent" "$core" || true
+                db_set_user_alert_state "$core" "$proto" "$name" last_alert_percent "$alert_percent" || failed=true
+            fi
+        fi
+    done <<<"$users"
+    [[ "$failed" == false ]]
+}
+
+_sync_all_user_traffic_unlocked() {
+    local reset="${1:-true}" batch result updated=0 batch_updates status=no_core last_batch
+    local has_xray=false has_singbox=false query_failed=false
+    [[ -f "$DB_FILE" ]] || return 1
+    _ensure_singbox_default_users || return 1
+    last_batch=$(jq -r '.meta.last_traffic_batch // ""' "$DB_FILE") || return 1
+
+    for batch in "$CFG"/.traffic-pending.*; do
+        [[ -d "$batch" ]] || continue
+        if [[ "${batch##*/}" == "$last_batch" ]]; then
+            rm -rf "$batch" || return 1
+            continue
+        fi
+        result=0
+        _replay_traffic_batch "$batch" || result=$?
+        if (( result == 1 )); then
+            mark_traffic_sync_result write_error "$updated"
+            return 1
+        fi
+        (( result != 2 )) || query_failed=true
+        batch_updates=$(jq -r '.meta.last_traffic_batch_updates // 0' "$DB_FILE") || return 1
+        updated=$((updated + batch_updates))
     done
 
-    # 遍历支持用户级统计的 Sing-box 协议
-    if [[ "$has_singbox" == "true" ]] && singbox_stats_available; then
-        for proto in hy2 tuic anytls vless-singbox; do
-            db_exists "singbox" "$proto" || continue
-            local mappings=$(_get_singbox_stat_user_mappings "$proto")
-            [[ -z "$mappings" ]] && continue
+    check_monthly_traffic_reset || return 1
+    check_daily_report || true
 
-            while IFS='|' read -r user stat_key; do
-                [[ -z "$user" || -z "$stat_key" ]] && continue
-
-                local uplink=$(grep -F "user>>>${stat_key}>>>traffic>>>uplink " "$tmp_stats" 2>/dev/null | awk '{print $NF}')
-                local downlink=$(grep -F "user>>>${stat_key}>>>traffic>>>downlink " "$tmp_stats" 2>/dev/null | awk '{print $NF}')
-
-                uplink=${uplink:-0}
-                downlink=${downlink:-0}
-                local traffic=$((uplink + downlink))
-
-                if [[ "$traffic" -gt 0 ]]; then
-                    db_update_user_traffic "singbox" "$proto" "$user" "$traffic"
-                    ((updated++))
-
-                    local quota=$(db_get_user_field "singbox" "$proto" "$user" "quota")
-                    local used=$(db_get_user_field "singbox" "$proto" "$user" "used")
-
-                    if [[ "$quota" -gt 0 ]]; then
-                        local percent=$((used * 100 / quota))
-                        if [[ "$used" -ge "$quota" ]]; then
-                            local exceeded_notified=$(db_get_user_alert_state "singbox" "$proto" "$user" "quota_exceeded_notified")
-                            if [[ "$exceeded_notified" != "true" ]]; then
-                                if ! db_set_user_enabled "singbox" "$proto" "$user" "false"; then
-                                    _err "用户 $user ($proto) 配额禁用或配置重载失败" >&2
-                                    continue
-                                fi
-                                db_set_user_alert_state "singbox" "$proto" "$user" "quota_exceeded_notified" "true"
-                                tg_send_over_quota "$user" "$proto" "$used" "$quota" "singbox"
-                            fi
-                        elif [[ "$percent" -ge "$notify_percent" ]]; then
-                            local last_alert=$(db_get_user_alert_state "singbox" "$proto" "$user" "last_alert_percent")
-                            last_alert=${last_alert:-0}
-                            local should_alert=false
-                            local current_threshold=0
-                            for threshold in "${alert_thresholds[@]}"; do
-                                if [[ "$percent" -ge "$threshold" && "$last_alert" -lt "$threshold" ]]; then
-                                    should_alert=true
-                                    current_threshold=$threshold
-                                fi
-                            done
-                            if [[ "$should_alert" == "true" ]]; then
-                                tg_send_quota_alert "$user" "$proto" "$used" "$quota" "$percent" "singbox"
-                                db_set_user_alert_state "singbox" "$proto" "$user" "last_alert_percent" "$current_threshold"
-                            fi
-                        fi
-                    fi
-                fi
-            done <<< "$mappings"
-        done
+    _pgrep xray && has_xray=true
+    if _pgrep sing-box; then
+        status=no_stats
+        if singbox_stats_available; then
+            has_singbox=true
+        fi
     fi
-    
-    rm -f "$tmp_stats"
-    
-    # 批量处理完成后统一重载配置（避免循环内多次重启）
-    if [[ "$need_reload" == "true" ]]; then
-        generate_xray_config 2>/dev/null
-        svc restart vless-reality 2>/dev/null
+    if [[ "$has_xray" == true || "$has_singbox" == true ]]; then
+        status=no_stats
+        batch=$(mktemp -d "$CFG/.traffic-pending.XXXXXX") || { mark_traffic_sync_result temp_error "$updated"; return 1; }
+        if ! { : >"$batch/xray" && : >"$batch/singbox"; }; then
+            rm -rf "$batch"
+            mark_traffic_sync_result temp_error "$updated"
+            return 1
+        fi
+        if [[ "$has_xray" == true ]]; then
+            xray_api_query "" "$reset" >"$batch/xray" || query_failed=true
+        fi
+        if [[ "$has_singbox" == true ]]; then
+            singbox_api_query "user>>>" "$reset" >"$batch/singbox" || query_failed=true
+        fi
+        result=0
+        _replay_traffic_batch "$batch" || result=$?
+        if (( result == 1 )); then
+            mark_traffic_sync_result write_error "$updated"
+            return 1
+        fi
+        (( result != 2 )) || query_failed=true
+        batch_updates=$(jq -r '.meta.last_traffic_batch_updates // 0' "$DB_FILE") || return 1
+        updated=$((updated + batch_updates))
     fi
 
-    mark_traffic_sync_result "ok" "$updated"
-    
-    return 0
+    (( updated == 0 )) || status=ok
+    if ! _check_traffic_quotas; then
+        mark_traffic_sync_result quota_error "$updated"
+        return 1
+    fi
+    if [[ "$query_failed" == true ]]; then
+        mark_traffic_sync_result query_error "$updated"
+        _err "部分流量统计请求失败"
+        return 1
+    fi
+    mark_traffic_sync_result "$status" "$updated"
 }
 
 # 同步所有用户流量到数据库
 # 用法: sync_all_user_traffic [reset]
 sync_all_user_traffic() {
-    local reset="${1:-true}" owner attempt rc
+    local reset="${1:-true}" owner attempt rc lock_fd
+
+    if command -v flock >/dev/null 2>&1; then
+        exec {lock_fd}>"$TRAFFIC_SYNC_LOCK_DIR.file" || return 1
+        if ! flock -w 10 "$lock_fd"; then
+            exec {lock_fd}>&-
+            _err "等待流量同步锁超时"
+            return 1
+        fi
+        rc=0
+        _sync_all_user_traffic_unlocked "$reset" || rc=$?
+        exec {lock_fd}>&-
+        return "$rc"
+    fi
 
     for attempt in {1..10}; do
         if mkdir "$TRAFFIC_SYNC_LOCK_DIR" 2>/dev/null; then
-            printf '%s\n' "$$" > "$TRAFFIC_SYNC_LOCK_DIR/pid"
-            _sync_all_user_traffic_unlocked "$reset"
-            rc=$?
+            printf '%s\n' "$BASHPID" > "$TRAFFIC_SYNC_LOCK_DIR/pid" || { rmdir "$TRAFFIC_SYNC_LOCK_DIR"; return 1; }
+            rc=0
+            _sync_all_user_traffic_unlocked "$reset" || rc=$?
             rm -f "$TRAFFIC_SYNC_LOCK_DIR/pid" 2>/dev/null
             rmdir "$TRAFFIC_SYNC_LOCK_DIR" 2>/dev/null || true
             return "$rc"
@@ -2869,8 +2864,8 @@ sync_all_user_traffic() {
         sleep 1
     done
 
-    # 另一个同步任务仍在运行；它完成后数据库即为最新，避免再次 reset。
-    return 0
+    _err "等待流量同步锁超时"
+    return 1
 }
 
 # 获取所有用户流量统计 (用于显示)
@@ -3145,21 +3140,22 @@ reset_monthly_user_traffic() {
     [[ ! -f "$DB_FILE" ]] && return 0
     local month_key
     month_key=$(date +%Y-%m)
-    echo "$month_key" > "$TRAFFIC_MONTHLY_RESET_LAST_FILE"
-
     _db_apply '
       if .xray then
         .xray |= with_entries(
           .value |= (
             if type == "array" then
-              map(if .users then .users |= map(.used = 0 | .enabled = true | del(.alert.last_alert_percent, .alert.quota_exceeded_notified)) else . end)
+              map(if .users then .users |= map(.used = 0 | .enabled = true |
+                del(.last_alert_percent, .quota_exceeded_notified, .quota_reload_pending, .alert.last_alert_percent, .alert.quota_exceeded_notified)) else . end)
             else
-              if .users then .users |= map(.used = 0 | .enabled = true | del(.alert.last_alert_percent, .alert.quota_exceeded_notified)) else . end
+              if .users then .users |= map(.used = 0 | .enabled = true |
+                del(.last_alert_percent, .quota_exceeded_notified, .quota_reload_pending, .alert.last_alert_percent, .alert.quota_exceeded_notified)) else . end
             end
           )
         )
       else . end
-    '
+    ' || return 1
+    printf '%s\n' "$month_key" >"$TRAFFIC_MONTHLY_RESET_LAST_FILE" || return 1
     _ok "已按月重置 Xray 用户流量"
 }
 
@@ -3414,7 +3410,7 @@ _save_join_info() {
 # 将一个 Snell 入站追加为 JOIN 条目。每个端口独立保留其凭据；ShadowTLS
 # 的 SNI/密码也进入 JOIN 原文，供客户端导入时完整恢复。
 _snell_append_join_record() {
-    local join_file="$1" protocol="$2" record="$3"
+    local join_file="$1" protocol="$2" record="$3" addresses="$4"
     local port psk version sni stls_password data_prefix link_func
     port=$(jq -r '.port' <<<"$record") || return 1
     psk=$(jq -r '.psk' <<<"$record") || return 1
@@ -3432,7 +3428,7 @@ _snell_append_join_record() {
     fi
 
     local ipv4 ipv6 label ip ipfmt data code link
-    IFS='|' read -r ipv4 ipv6 <<< "$(get_connection_addresses)"
+    IFS='|' read -r ipv4 ipv6 <<< "$addresses"
     for label in V4 V6; do
         ip=$([[ "$label" == V4 ]] && printf '%s' "$ipv4" || printf '%s' "$ipv6")
         [[ -n "$ip" ]] || continue
@@ -3455,7 +3451,7 @@ _snell_append_join_record() {
 # 从 .singbox 数据重建 v4/v5 JOIN 文件，并以所有现存协议 JOIN 文件重建聚合。
 # 调用方已有事务快照；任一写入失败会由调用方回滚，绝不报告半成功节点变更。
 regenerate_singbox_snell_v45_join_info() {
-    local db_file="${1:-$DB_FILE}" tmpdir protocol record join base aggregate
+    local db_file="${1:-$DB_FILE}" tmpdir protocol record join base aggregate addresses=""
     local protocols=(snell snell-v5 snell-shadowtls snell-v5-shadowtls)
     [[ -f "$db_file" ]] || return 1
     tmpdir=$(mktemp -d "$CFG/.singbox-join.XXXXXX") || return 1
@@ -3464,7 +3460,8 @@ regenerate_singbox_snell_v45_join_info() {
         join="$tmpdir/${protocol}.join"
         while IFS= read -r record; do
             [[ -n "$record" ]] || continue
-            _snell_append_join_record "$join" "$protocol" "$record" || { rm -rf "$tmpdir"; return 1; }
+            [[ -n "$addresses" ]] || addresses=$(get_connection_addresses) || { rm -rf "$tmpdir"; return 1; }
+            _snell_append_join_record "$join" "$protocol" "$record" "$addresses" || { rm -rf "$tmpdir"; return 1; }
         done < <(db_protocol_configs singbox "$protocol" 2>/dev/null)
         [[ -s "$join" ]] || rm -f "$join"
     done
@@ -4038,6 +4035,7 @@ filter_installed() { # filter_installed "proto1 proto2 ..."
     for p in $1; do
         grep -qx "$p" <<<"$installed" && echo "$p"
     done
+    return 0
 }
 
 get_xray_protocols()       { filter_installed "$XRAY_PROTOCOLS"; }
@@ -4143,19 +4141,30 @@ gen_xray_user_routing_outbounds() {
 }
 
 # 生成 Xray 多 inbounds 配置
-generate_xray_config() {
-    local xray_protocols=$(get_xray_protocols)
+generate_xray_config() (
+    local output="${1:-$CFG/config.json}" work
+    mkdir -p "$CFG" && mkdir -p /var/log/xray || return 1
+    work=$(mktemp -d "${output}.build.XXXXXX") || return 1
+    trap 'rm -rf "$work"' EXIT
+    if ! _build_xray_config "$work/config.json" ||
+       ! xray run -test -c "$work/config.json" >"$work/check.log" 2>&1 ||
+       ! chmod 600 "$work/config.json" || ! mv -f "$work/config.json" "$output"; then
+        [[ ! -s "$work/check.log" ]] || cat "$work/check.log" >&2
+        _err "Xray 配置生成或校验失败，保留原配置"
+        return 1
+    fi
+    _ok "Xray 配置生成成功" || true
+)
+
+_build_xray_config() {
+    local config_file="$1" xray_protocols
+    xray_protocols=$(get_xray_protocols) || return 1
     [[ -z "$xray_protocols" ]] && return 1
 
     # 为旧版数据库补齐 REALITY 回落限速参数，再生成最终配置。
     db_migrate_reality_fallback_limits || {
         _warn "REALITY 回落限速参数迁移失败，将使用临时参数生成配置"
     }
-    
-    mkdir -p "$CFG"
-    
-    # 确保日志目录存在
-    mkdir -p /var/log/xray
     
     # 读取直连出口 IP 版本设置（默认 AsIs）
     local direct_ip_version="as_is"
@@ -4479,18 +4488,18 @@ generate_xray_config() {
             inbounds: [{listen: "127.0.0.1", port: 10085, protocol: "dokodemo-door", settings: {address: "127.0.0.1"}, tag: "api"}],
             outbounds: $outbounds,
             routing: {domainStrategy: "IPIfNonMatch", rules: [], balancers: $balancers}
-        }' > "$CFG/config.json"
+        }' > "$config_file" || return 1
 
         # 添加路由规则（API 规则放最前面）
         if [[ -n "$routing_rules" && "$routing_rules" != "[]" ]]; then
             local api_rule='{"type": "field", "inboundTag": ["api"], "outboundTag": "api"}'
             local all_rules=$(echo "$routing_rules" | jq --argjson api "$api_rule" '[$api] + .')
-            local tmp=$(mktemp)
-            jq --argjson rules "$all_rules" '.routing.rules = $rules' "$CFG/config.json" > "$tmp" && mv "$tmp" "$CFG/config.json"
+            local tmp="${config_file}.tmp"
+            jq --argjson rules "$all_rules" '.routing.rules = $rules' "$config_file" > "$tmp" && mv "$tmp" "$config_file" || return 1
         else
             # 即使没有其他规则，也要添加 API 规则
-            local tmp=$(mktemp)
-            jq '.routing.rules = [{"type": "field", "inboundTag": ["api"], "outboundTag": "api"}]' "$CFG/config.json" > "$tmp" && mv "$tmp" "$CFG/config.json"
+            local tmp="${config_file}.tmp"
+            jq '.routing.rules = [{"type": "field", "inboundTag": ["api"], "outboundTag": "api"}]' "$config_file" > "$tmp" && mv "$tmp" "$config_file" || return 1
         fi
 
         # 检查是否使用了leastPing或leastLoad策略,添加burstObservatory配置
@@ -4527,7 +4536,7 @@ generate_xray_config() {
             done < <(echo "$balancer_groups" | jq -c '.[]')
 
             # 添加burstObservatory配置
-            local tmp=$(mktemp)
+            local tmp="${config_file}.tmp"
             jq --argjson selectors "$subject_selectors" '
                 .burstObservatory = {
                     subjectSelector: $selectors,
@@ -4538,7 +4547,7 @@ generate_xray_config() {
                         timeout: "5s"
                     }
                 }
-            ' "$CFG/config.json" > "$tmp" && mv "$tmp" "$CFG/config.json"
+            ' "$config_file" > "$tmp" && mv "$tmp" "$config_file" || return 1
         fi
     else
         # 无全局分流规则时，仍然需要检查用户级路由规则和负载均衡器
@@ -4614,13 +4623,13 @@ generate_xray_config() {
                 inbounds: [{listen: "127.0.0.1", port: 10085, protocol: "dokodemo-door", settings: {address: "127.0.0.1"}, tag: "api"}],
                 outbounds: $outbounds,
                 routing: {domainStrategy: "IPIfNonMatch", rules: $rules, balancers: $balancers}
-            }' > "$CFG/config.json"
+            }' > "$config_file" || return 1
             
             # 添加多IP路由 outbound 支持（routing 规则将在 inbound 添加完成后统一添加）
             local ip_routing_outbounds=$(gen_xray_ip_routing_outbounds)
             if [[ -n "$ip_routing_outbounds" && "$ip_routing_outbounds" != "[]" ]]; then
-                local tmp=$(mktemp)
-                jq --argjson ip_outs "$ip_routing_outbounds" '.outbounds += $ip_outs' "$CFG/config.json" > "$tmp" && mv "$tmp" "$CFG/config.json"
+                local tmp="${config_file}.tmp"
+                jq --argjson ip_outs "$ip_routing_outbounds" '.outbounds += $ip_outs' "$config_file" > "$tmp" && mv "$tmp" "$config_file" || return 1
             fi
         else
             # 无任何用户路由规则时
@@ -4640,7 +4649,7 @@ generate_xray_config() {
                     inbounds: [{listen: "127.0.0.1", port: 10085, protocol: "dokodemo-door", settings: {address: "127.0.0.1"}, tag: "api"}],
                     outbounds: $outbounds,
                     routing: {domainStrategy: "IPIfNonMatch", rules: [{"type": "field", "inboundTag": ["api"], "outboundTag": "api"}]}
-                }' > "$CFG/config.json"
+                }' > "$config_file" || return 1
             else
                 # 无任何路由规则，使用简单直连配置（仍需要 API 规则）
                 jq -n --argjson direct "$direct_outbound" '{
@@ -4651,72 +4660,30 @@ generate_xray_config() {
                     inbounds: [{listen: "127.0.0.1", port: 10085, protocol: "dokodemo-door", settings: {address: "127.0.0.1"}, tag: "api"}],
                     outbounds: [$direct, {protocol: "blackhole", tag: "api"}],
                     routing: {domainStrategy: "IPIfNonMatch", rules: [{"type": "field", "inboundTag": ["api"], "outboundTag": "api"}]}
-                }' > "$CFG/config.json"
+                }' > "$config_file" || return 1
             fi
         fi
     fi
     
-    # 为每个 Xray 协议添加 inbound，并统计成功数量
-    local success_count=0
-    local failed_protocols=""
-    local p
-    for p in $xray_protocols; do
-        # 获取协议配置
-        local cfg=$(db_get "xray" "$p")
-
-        # 检查是否为多端口数组
-        if echo "$cfg" | jq -e 'type == "array"' >/dev/null 2>&1; then
-            # 多端口模式：为每个端口创建临时单端口配置
-            local port_count=$(echo "$cfg" | jq 'length')
-            local i=0
-            local port_success=0
-
-            while [[ $i -lt $port_count ]]; do
-                local single_cfg=$(echo "$cfg" | jq ".[$i]")
-                local port=$(echo "$single_cfg" | jq -r '.port')
-
-                # 临时存储单端口配置
-                local tmp_protocol="${p}_port_${port}"
-                db_add "xray" "$tmp_protocol" "$single_cfg"
-
-                # 调用原有函数处理
-                if add_xray_inbound_v2 "$tmp_protocol"; then
-                    ((port_success++))
-                fi
-
-                # 清理临时配置
-                db_del "xray" "$tmp_protocol"
-
-                ((i++))
-            done
-
-            if [[ $port_success -gt 0 ]]; then
-                ((success_count++))
-            else
-                _warn "协议 $p 配置生成失败，跳过"
-                failed_protocols+="$p "
-            fi
-        else
-            # 单端口模式：使用原有逻辑
-            if add_xray_inbound_v2 "$p"; then
-                ((success_count++))
-            else
-                _warn "协议 $p 配置生成失败，跳过"
-                failed_protocols+="$p "
-            fi
+    # 多端口记录直接传给生成器，避免将临时协议写入共享数据库。
+    local protocol records record
+    for protocol in $xray_protocols; do
+        records=$(db_protocol_configs xray "$protocol") || return 1
+        if [[ -z "$records" ]]; then
+            _err "协议 $protocol 没有可用的端口配置"
+            return 1
         fi
+        while IFS= read -r record; do
+            if ! add_xray_inbound_v2 "$protocol" "$record" "$config_file"; then
+                _err "协议 $protocol 的入站配置生成失败"
+                return 1
+            fi
+        done <<<"$records"
     done
-    
-    # 检查是否至少有一个 inbound 成功添加
-    if [[ $success_count -eq 0 ]]; then
-        _err "没有任何协议配置成功生成"
-        return 1
-    fi
 
     # 最终净化 Xray 不支持的 tracker/geosite 规则（仅影响 Xray；Sing-box 保留对应限制）
-    if [[ -f "$CFG/config.json" ]]; then
-        local tmp=$(mktemp)
-        if jq '
+    local tmp="${config_file}.tmp"
+    jq '
             if .routing and .routing.rules then
                 .routing.rules = [
                     .routing.rules[] |
@@ -4731,86 +4698,33 @@ generate_xray_config() {
                     )
                 ]
             else . end
-        ' "$CFG/config.json" > "$tmp" 2>/dev/null; then
-            mv "$tmp" "$CFG/config.json"
-        else
-            rm -f "$tmp"
-        fi
-    fi
-    
-    # 验证最终配置文件的 JSON 格式
-    if ! jq empty "$CFG/config.json" 2>/dev/null; then
-        _err "生成的 Xray 配置文件 JSON 格式错误"
-        return 1
-    fi
-    
-    # 检查 inbounds 数组是否为空
-    local inbound_count=$(jq '.inbounds | length' "$CFG/config.json" 2>/dev/null)
-    if [[ "$inbound_count" == "0" || -z "$inbound_count" ]]; then
-        _err "Xray 配置中没有有效的 inbound"
-        return 1
-    fi
-    
+    ' "$config_file" >"$tmp" && mv "$tmp" "$config_file" || return 1
+
     # 多IP路由：在所有 inbound 添加完成后，更新 routing 规则
     # 因为 routing 规则需要知道实际生成的 inbound tag
     if db_ip_routing_enabled; then
-        local inbounds_json=$(jq '.inbounds' "$CFG/config.json" 2>/dev/null || echo "[]")
-        local ip_routing_rules=$(gen_xray_ip_routing_rules "$inbounds_json")
+        local inbounds_json ip_routing_rules
+        inbounds_json=$(jq '.inbounds' "$config_file") || return 1
+        ip_routing_rules=$(gen_xray_ip_routing_rules "$inbounds_json") || return 1
         
         if [[ -n "$ip_routing_rules" && "$ip_routing_rules" != "[]" ]]; then
-            local tmp=$(mktemp)
             # 将多IP路由规则放在 routing.rules 最前面（在 api 规则之后）
             jq --argjson ip_rules "$ip_routing_rules" '
                 .routing.rules = (
                     [.routing.rules[0]] + $ip_rules + .routing.rules[1:]
                 )
-            ' "$CFG/config.json" > "$tmp" && mv "$tmp" "$CFG/config.json"
+            ' "$config_file" > "$tmp" && mv "$tmp" "$config_file" || return 1
         fi
     fi
     
-    if [[ -n "$failed_protocols" ]]; then
-        _warn "以下协议配置失败: $failed_protocols"
-    fi
-    
-    _ok "Xray 配置生成成功 ($success_count 个协议)"
-    return 0
+    jq -e 'any(.inbounds[]; .tag != "api")' "$config_file" >/dev/null
 }
 
-# 处理单个端口实例的 inbound 生成
-# 参数: $1=protocol, $2=config_json
-_add_single_xray_inbound() {
-    local protocol="$1"
-    local cfg="$2"
-    
-    # 从配置中提取字段
-    local port=$(echo "$cfg" | jq -r '.port // empty')
-    [[ -z "$port" ]] && return 1
-    
-    # 调用原有的 inbound 生成逻辑
-    # 这里暂时返回成功，后续会补充完整逻辑
-    return 0
-}
-
-# 使用 jq 动态构建 inbound (重构版 - 只从数据库读取)
+# 使用协议记录在候选文件中构建入站。
 add_xray_inbound_v2() {
-    local protocol=$1
-    
-    # 从数据库读取配置
-    local cfg=""
-    if db_exists "xray" "$protocol"; then
-        cfg=$(db_get "xray" "$protocol")
-    else
-        _err "协议 $protocol 在数据库中不存在 (xray 分类)"
-        return 1
-    fi
-    
-    [[ -z "$cfg" ]] && { _err "协议 $protocol 配置为空"; return 1; }
-    
-    # 提取基础协议名（去掉 _port_xxx 后缀）
-    local base_protocol="$protocol"
-    if [[ "$protocol" =~ ^(.+)_port_[0-9]+$ ]]; then
-        base_protocol="${BASH_REMATCH[1]}"
-    fi
+    local base_protocol="$1" cfg="$2" config_file="$3"
+    local has_users
+    has_users=$(jq '(.users // []) | length > 0' <<<"$cfg") || return 1
     
     # 从配置中提取字段
     local port=$(echo "$cfg" | jq -r '.port // empty')
@@ -4882,8 +4796,7 @@ add_xray_inbound_v2() {
         fallbacks=$(echo "$fallbacks" | jq --arg p "$trojan_ws_path" --argjson d "$trojan_ws_port" '. += [{"path":$p,"dest":$d,"xver":0}]')
     fi
     
-    local inbound_json=""
-    local tmp_inbound=$(mktemp)
+    local tmp_inbound="${config_file}.inbound" tmp_config="${config_file}.tmp"
     
     # 检测是否使用真实证书 (Reality 需要特殊处理 dest)
     local reality_dest="${sni}:443"
@@ -4905,7 +4818,7 @@ add_xray_inbound_v2() {
             if [[ "$security_mode" == "encryption" ]]; then
                 local decryption=$(echo "$cfg" | jq -r '.decryption // "none"')
                 local clients=$(gen_xray_vless_clients "$base_protocol" "" "$port")
-                [[ -z "$clients" || "$clients" == "[]" ]] && clients="[{\"id\":\"$uuid\",\"email\":\"default@${base_protocol}\"}]"
+                [[ "$has_users" == false && ( -z "$clients" || "$clients" == "[]" ) ]] && clients="[{\"id\":\"$uuid\",\"email\":\"default@${base_protocol}\"}]"
 
                 jq -n \
                     --argjson port "$port" \
@@ -4927,12 +4840,12 @@ add_xray_inbound_v2() {
                     },
                     sniffing: {enabled: true, destOverride: ["http","tls"]},
                     tag: $tag
-                }' > "$tmp_inbound"
+                }' > "$tmp_inbound" || return 1
             else
                 # VLESS+Reality - 使用 jq 安全构建 (支持 WS 回落)
                 # 获取完整的用户列表（包含子用户和 email，用于流量统计）
                 local clients=$(gen_xray_vless_clients "$base_protocol" "xtls-rprx-vision" "$port")
-                [[ -z "$clients" || "$clients" == "[]" ]] && clients="[{\"id\":\"$uuid\",\"email\":\"default@${base_protocol}\",\"flow\":\"xtls-rprx-vision\"}]"
+                [[ "$has_users" == false && ( -z "$clients" || "$clients" == "[]" ) ]] && clients="[{\"id\":\"$uuid\",\"email\":\"default@${base_protocol}\",\"flow\":\"xtls-rprx-vision\"}]"
                 
                 jq -n \
                     --argjson port "$port" \
@@ -4970,14 +4883,14 @@ add_xray_inbound_v2() {
                     },
                     sniffing: {enabled: true, destOverride: ["http","tls"]},
                     tag: $tag
-                }' > "$tmp_inbound"
+                }' > "$tmp_inbound" || return 1
             fi
             ;;
         vless-vision)
             # VLESS-Vision - 使用 jq 安全构建
             # 获取完整的用户列表（包含子用户和 email，用于流量统计）
             local clients=$(gen_xray_vless_clients "$base_protocol" "xtls-rprx-vision" "$port")
-            [[ -z "$clients" || "$clients" == "[]" ]] && clients="[{\"id\":\"$uuid\",\"email\":\"default@${base_protocol}\",\"flow\":\"xtls-rprx-vision\"}]"
+            [[ "$has_users" == false && ( -z "$clients" || "$clients" == "[]" ) ]] && clients="[{\"id\":\"$uuid\",\"email\":\"default@${base_protocol}\",\"flow\":\"xtls-rprx-vision\"}]"
             
             jq -n \
                 --argjson port "$port" \
@@ -5007,13 +4920,13 @@ add_xray_inbound_v2() {
                     }
                 },
                 tag: $tag
-            }' > "$tmp_inbound"
+            }' > "$tmp_inbound" || return 1
             ;;
         vless-ws)
             # 获取完整的用户列表（包含子用户和 email，用于流量统计）
             # vless-ws 不需要 flow
             local clients=$(gen_xray_vless_clients "$base_protocol" "" "$port")
-            [[ -z "$clients" || "$clients" == "[]" ]] && clients="[{\"id\":\"$uuid\",\"email\":\"default@${base_protocol}\"}]"
+            [[ "$has_users" == false && ( -z "$clients" || "$clients" == "[]" ) ]] && clients="[{\"id\":\"$uuid\",\"email\":\"default@${base_protocol}\"}]"
             
             if [[ "$has_master" == "true" ]]; then
                 # 回落模式：监听本地
@@ -5035,7 +4948,7 @@ add_xray_inbound_v2() {
                     },
                     sniffing: {enabled: true, destOverride: ["http","tls"]},
                     tag: $tag
-                }' > "$tmp_inbound"
+                }' > "$tmp_inbound" || return 1
             else
                 # 独立模式：监听公网
                 jq -n \
@@ -5067,13 +4980,13 @@ add_xray_inbound_v2() {
                     },
                     sniffing: {enabled: true, destOverride: ["http","tls"]},
                     tag: $tag
-                }' > "$tmp_inbound"
+                }' > "$tmp_inbound" || return 1
             fi
             ;;
         vless-ws-notls)
             # VLESS-WS 无 TLS - 专为 CF Tunnel 设计
             local clients=$(gen_xray_vless_clients "$base_protocol" "" "$port")
-            [[ -z "$clients" || "$clients" == "[]" ]] && clients="[{\"id\":\"$uuid\",\"email\":\"default@${base_protocol}\"}]"
+            [[ "$has_users" == false && ( -z "$clients" || "$clients" == "[]" ) ]] && clients="[{\"id\":\"$uuid\",\"email\":\"default@${base_protocol}\"}]"
             
             # 从数据库获取 host 配置
             local host=$(db_get_field "xray" "$base_protocol" "host")
@@ -5098,12 +5011,12 @@ add_xray_inbound_v2() {
                 },
                 sniffing: {enabled: true, destOverride: ["http","tls"]},
                 tag: $tag
-            }' > "$tmp_inbound"
+            }' > "$tmp_inbound" || return 1
             ;;
         vless-xhttp)
             # 获取完整的用户列表（包含子用户和 email，用于流量统计）
             local clients=$(gen_xray_vless_clients "$base_protocol" "" "$port")
-            [[ -z "$clients" || "$clients" == "[]" ]] && clients="[{\"id\":\"$uuid\",\"email\":\"default@${base_protocol}\"}]"
+            [[ "$has_users" == false && ( -z "$clients" || "$clients" == "[]" ) ]] && clients="[{\"id\":\"$uuid\",\"email\":\"default@${base_protocol}\"}]"
             
             jq -n \
                 --argjson port "$port" \
@@ -5138,7 +5051,7 @@ add_xray_inbound_v2() {
                 },
                 sniffing: {enabled: true, destOverride: ["http","tls"]},
                 tag: $tag
-            }' > "$tmp_inbound"
+            }' > "$tmp_inbound" || return 1
             ;;
         vless-xhttp-cdn)
             # VLESS+XHTTP+TLS+CDN 模式 - Nginx 反代 h2c，无 Reality
@@ -5147,7 +5060,7 @@ add_xray_inbound_v2() {
             
             # 获取完整的用户列表（包含子用户和 email，用于流量统计）
             local clients=$(gen_xray_vless_clients "$base_protocol" "" "$port")
-            [[ -z "$clients" || "$clients" == "[]" ]] && clients="[{\"id\":\"$uuid\",\"email\":\"default@${base_protocol}\"}]"
+            [[ "$has_users" == false && ( -z "$clients" || "$clients" == "[]" ) ]] && clients="[{\"id\":\"$uuid\",\"email\":\"default@${base_protocol}\"}]"
             
             jq -n \
                 --argjson port "$internal_port" \
@@ -5166,12 +5079,12 @@ add_xray_inbound_v2() {
                 },
                 sniffing: {enabled: true, destOverride: ["http","tls"]},
                 tag: $tag
-            }' > "$tmp_inbound"
+            }' > "$tmp_inbound" || return 1
             ;;
         vmess-ws)
             # 获取完整的用户列表（包含子用户和 email，用于流量统计）
             local clients=$(gen_xray_vmess_clients "$base_protocol")
-            [[ -z "$clients" || "$clients" == "[]" ]] && clients="[{\"id\":\"$uuid\",\"email\":\"default@${base_protocol}\",\"alterId\":0}]"
+            [[ "$has_users" == false && ( -z "$clients" || "$clients" == "[]" ) ]] && clients="[{\"id\":\"$uuid\",\"email\":\"default@${base_protocol}\",\"alterId\":0}]"
             
             if [[ "$has_master" == "true" ]]; then
                 jq -n \
@@ -5191,7 +5104,7 @@ add_xray_inbound_v2() {
                         wsSettings: {path: $path, headers: {Host: $sni}}
                     },
                     tag: $tag
-                }' > "$tmp_inbound"
+                }' > "$tmp_inbound" || return 1
             else
                 jq -n \
                     --argjson port "$port" \
@@ -5217,13 +5130,13 @@ add_xray_inbound_v2() {
                         wsSettings: {path: $path, headers: {Host: $sni}}
                     },
                     tag: $tag
-                }' > "$tmp_inbound"
+                }' > "$tmp_inbound" || return 1
             fi
             ;;
         trojan)
             # 获取完整的用户列表（包含子用户和 email，用于流量统计）
             local clients=$(gen_xray_trojan_clients "$base_protocol")
-            [[ -z "$clients" || "$clients" == "[]" ]] && clients="[{\"password\":\"$password\",\"email\":\"default@${base_protocol}\"}]"
+            [[ "$has_users" == false && ( -z "$clients" || "$clients" == "[]" ) ]] && clients="[{\"password\":\"$password\",\"email\":\"default@${base_protocol}\"}]"
             
             jq -n \
                 --argjson port "$port" \
@@ -5247,7 +5160,7 @@ add_xray_inbound_v2() {
                     tlsSettings: {certificates: [{certificateFile: $cert, keyFile: $key}]}
                 },
                 tag: $tag
-            }' > "$tmp_inbound"
+            }' > "$tmp_inbound" || return 1
             ;;
         trojan-ws)
             local path=$(echo "$cfg" | jq -r '.path // "/trojan"')
@@ -5255,7 +5168,7 @@ add_xray_inbound_v2() {
             
             # 获取完整的用户列表（包含子用户和 email，用于流量统计）
             local clients=$(gen_xray_trojan_clients "$base_protocol")
-            [[ -z "$clients" || "$clients" == "[]" ]] && clients="[{\"password\":\"$password\",\"email\":\"default@${base_protocol}\"}]"
+            [[ "$has_users" == false && ( -z "$clients" || "$clients" == "[]" ) ]] && clients="[{\"password\":\"$password\",\"email\":\"default@${base_protocol}\"}]"
             
             # Trojan-WS 作为回落协议或独立运行
             if _has_master_protocol; then
@@ -5277,7 +5190,7 @@ add_xray_inbound_v2() {
                         wsSettings: {path: $path, headers: {Host: $sni}}
                     },
                     tag: $tag
-                }' > "$tmp_inbound"
+                }' > "$tmp_inbound" || return 1
             else
                 # 独立运行，需要 TLS
                 jq -n \
@@ -5304,7 +5217,7 @@ add_xray_inbound_v2() {
                         wsSettings: {path: $path, headers: {Host: $sni}}
                     },
                     tag: $tag
-                }' > "$tmp_inbound"
+                }' > "$tmp_inbound" || return 1
             fi
             ;;
         socks)
@@ -5343,7 +5256,7 @@ add_xray_inbound_v2() {
                         }
                     },
                     tag: $tag
-                }' > "$tmp_inbound"
+                }' > "$tmp_inbound" || return 1
             else
                 # SOCKS5 无 TLS
                 jq -n \
@@ -5362,7 +5275,7 @@ add_xray_inbound_v2() {
                         udp: true
                     } + (if $auth_mode == "noauth" then {} else {accounts: [{user: $username, pass: $password}]} end)),
                     tag: $tag
-                }' > "$tmp_inbound"
+                }' > "$tmp_inbound" || return 1
             fi
             ;;
         ss2022|ss-legacy)
@@ -5382,7 +5295,7 @@ add_xray_inbound_v2() {
                     network: "tcp,udp"
                 },
                 tag: $tag
-            }' > "$tmp_inbound"
+            }' > "$tmp_inbound" || return 1
             ;;
         *)
             rm -f "$tmp_inbound"
@@ -5391,55 +5304,104 @@ add_xray_inbound_v2() {
     esac
     
     # 验证生成的 inbound JSON
-    if ! jq empty "$tmp_inbound" 2>/dev/null; then
-        _err "生成的 $protocol inbound JSON 格式错误"
-        rm -f "$tmp_inbound"
-        return 1
-    fi
-    
-    # 合并到主配置
-    local tmp_config=$(mktemp)
-    if jq '.inbounds += [input]' "$CFG/config.json" "$tmp_inbound" > "$tmp_config" 2>/dev/null; then
-        mv "$tmp_config" "$CFG/config.json"
-    else
-        _err "合并 $protocol 配置失败"
-        rm -f "$tmp_inbound" "$tmp_config"
-        return 1
-    fi
-    
-    # 多IP路由支持：为每个配置的入站IP创建独立的 inbound 副本
-    # 这样 routing 规则可以通过 inboundTag 匹配到正确的出站
+
+    local ip_rules='[]'
     if db_ip_routing_enabled; then
-        local ip_rules=$(db_get_ip_routing_rules)
-        if [[ -n "$ip_rules" && "$ip_rules" != "[]" ]]; then
-            while IFS= read -r rule; do
-                [[ -z "$rule" ]] && continue
-                local inbound_ip=$(echo "$rule" | jq -r '.inbound_ip')
-                [[ -z "$inbound_ip" ]] && continue
-                
-                # 为该入站IP创建专用的 inbound 副本
-                # tag 需要包含端口号，避免多协议时 tag 冲突
-                local ip_tag="ip-in-${inbound_ip//[.:]/-}-${port}"
-                local ip_inbound_file=$(mktemp)
-                
-                # 复制原始 inbound，修改 listen 和 tag
-                jq --arg listen "$inbound_ip" --arg tag "$ip_tag" \
-                    '.listen = $listen | .tag = $tag' "$tmp_inbound" > "$ip_inbound_file"
-                
-                if jq empty "$ip_inbound_file" 2>/dev/null; then
-                    local tmp2=$(mktemp)
-                    if jq '.inbounds += [input]' "$CFG/config.json" "$ip_inbound_file" > "$tmp2" 2>/dev/null; then
-                        mv "$tmp2" "$CFG/config.json"
-                    fi
-                    rm -f "$tmp2"
+        ip_rules=$(db_get_ip_routing_rules) || return 1
+        ip_rules=${ip_rules:-[]}
+    fi
+
+    # 在同一次 jq 写入中合并主入站与多 IP 路由的副本。
+    jq --argjson ip_rules "$ip_rules" --arg port "$port" '
+        input as $inbound |
+        .inbounds += ([$inbound] + [
+            $ip_rules[] | .inbound_ip | select(type == "string" and length > 0) |
+            . as $ip | $inbound + {listen: $ip, tag: ("ip-in-" + ($ip | gsub("[.:]"; "-")) + "-" + $port)}
+        ])
+    ' "$config_file" "$tmp_inbound" >"$tmp_config" &&
+        mv "$tmp_config" "$config_file"
+}
+
+_wait_for_xray_ready() {
+    local ports port attempt ready
+    ports=$(jq -r '[.inbounds[] | .port | select(type == "number" and . > 0)] | unique[]' "$CFG/config.json") || return 1
+    [[ -n "$ports" ]] || return 1
+    for ((attempt=0; attempt<30; attempt++)); do
+        ready=true
+        if svc status vless-reality >/dev/null 2>&1; then
+            while IFS= read -r port; do
+                if [[ -z "$(ss -H -lnt "sport = :$port" 2>/dev/null)" ]]; then
+                    ready=false
+                    break
                 fi
-                rm -f "$ip_inbound_file"
-            done < <(echo "$ip_rules" | jq -c '.[]')
+            done <<<"$ports"
+            [[ "$ready" == true ]] && return 0
+        fi
+        sleep 0.3
+    done
+    return 1
+}
+
+# 运行中的共享 Xray 更新失败时，恢复上一次配置及运行状态。
+_apply_xray_config() {
+    local reload_fd result=0
+    mkdir -p "$CFG" || return 1
+    if command -v flock >/dev/null 2>&1; then
+        exec {reload_fd}>"$CFG/.xray-reload.lock" || return 1
+        if ! flock -w 10 "$reload_fd"; then
+            exec {reload_fd}>&-
+            _err "等待 Xray 配置更新锁超时"
+            return 1
         fi
     fi
-    
-    rm -f "$tmp_inbound"
-    return 0
+    _apply_xray_config_locked "$@" || result=$?
+    [[ -z "${reload_fd:-}" ]] || exec {reload_fd}>&-
+    return "$result"
+}
+
+_apply_xray_config_locked() {
+    local mode="${1:-reload}" config="$CFG/config.json" snapshot action=start
+    if svc status vless-reality >/dev/null 2>&1; then
+        action=restart
+    elif [[ "$mode" != start ]]; then
+        generate_xray_config
+        return $?
+    fi
+
+    snapshot=$(mktemp -d "$CFG/.xray-reload.XXXXXX") || return 1
+    if [[ -f "$config" ]] && ! cp -p "$config" "$snapshot/config.json"; then
+        rm -rf "$snapshot"
+        return 1
+    fi
+    if ! generate_xray_config; then
+        rm -rf "$snapshot"
+        return 1
+    fi
+    if svc "$action" vless-reality && _wait_for_xray_ready; then
+        rm -rf "$snapshot"
+        return 0
+    fi
+
+    if [[ -f "$snapshot/config.json" ]]; then
+        mv -f "$snapshot/config.json" "$config" || {
+            _err "Xray 配置恢复失败，备份保留在 $snapshot"
+            return 1
+        }
+    else
+        rm -f "$config" || return 1
+    fi
+    rm -rf "$snapshot"
+    if [[ "$action" == restart && -f "$config" ]]; then
+        if ! { svc restart vless-reality && _wait_for_xray_ready; }; then
+            _err "已恢复 Xray 配置，但原服务恢复失败"
+            return 1
+        fi
+    elif svc status vless-reality >/dev/null 2>&1 && ! svc stop vless-reality; then
+        _err "Xray 服务恢复失败，请检查服务状态"
+        return 1
+    fi
+    _err "Xray 服务未就绪，已恢复原配置和运行状态"
+    return 1
 }
 
 #═══════════════════════════════════════════════════════════════════════════════
@@ -5844,18 +5806,22 @@ sync_time() {
 #═══════════════════════════════════════════════════════════════════════════════
 # 网络工具
 #═══════════════════════════════════════════════════════════════════════════════
-get_ipv4() {
-    [[ -n "$_CACHED_IPV4" ]] && { echo "$_CACHED_IPV4"; return; }
-    local result=$(curl -4 -sf --connect-timeout 5 https://ip.sb 2>/dev/null || curl -4 -sf --connect-timeout 5 https://ifconfig.me 2>/dev/null)
-    [[ -n "$result" ]] && _CACHED_IPV4="$result"
-    echo "$result"
+_get_public_ip() {
+    local family="$1" destination="${2:-}" cache_key="_CACHED_IPV$1" probe_ip
+    if [[ -z "${!cache_key:-}" ]]; then
+        probe_ip=$(curl "-$family" -fsS --connect-timeout 3 --max-time 5 https://ip.sb 2>/dev/null ||
+                   curl "-$family" -fsS --connect-timeout 3 --max-time 5 https://ifconfig.me 2>/dev/null) || probe_ip=""
+        printf -v "$cache_key" '%s' "$probe_ip"
+    fi
+    if [[ -n "$destination" ]]; then
+        printf -v "$destination" '%s' "${!cache_key}"
+    else
+        printf '%s\n' "${!cache_key}"
+    fi
 }
-get_ipv6() {
-    [[ -n "$_CACHED_IPV6" ]] && { echo "$_CACHED_IPV6"; return; }
-    local result=$(curl -6 -sf --connect-timeout 5 https://ip.sb 2>/dev/null || curl -6 -sf --connect-timeout 5 https://ifconfig.me 2>/dev/null)
-    [[ -n "$result" ]] && _CACHED_IPV6="$result"
-    echo "$result"
-}
+
+get_ipv4() { _get_public_ip 4 "${1:-}"; }
+get_ipv6() { _get_public_ip 6 "${1:-}"; }
 
 # 获取本机接口地址。公网 IP 探测失败时仅用于提示和局域网配置，不能替代
 # 公网地址参与域名解析校验。
@@ -5886,8 +5852,8 @@ get_local_ipv6() {
 # 输出格式: ipv4|ipv6
 get_connection_addresses() {
     local ipv4 ipv6
-    ipv4=$(get_ipv4)
-    ipv6=$(get_ipv6)
+    get_ipv4 ipv4
+    get_ipv6 ipv6
     if [[ -z "$ipv4" && -z "$ipv6" ]]; then
         ipv4=$(get_local_ipv4)
         ipv6=$(get_local_ipv6)
@@ -5899,8 +5865,8 @@ get_connection_addresses() {
 # 端口映射或隧道使用，因此这里只提示网络环境，永不阻断安装。
 show_install_network_environment() {
     local public_ipv4 public_ipv6 local_ipv4 local_ipv6
-    public_ipv4=$(get_ipv4)
-    public_ipv6=$(get_ipv6)
+    get_ipv4 public_ipv4
+    get_ipv6 public_ipv6
 
     echo -e "  公网 IPv4: ${public_ipv4:-${R}无${NC}}"
     echo -e "  公网 IPv6: ${public_ipv6:-${R}无${NC}}"
@@ -5924,9 +5890,9 @@ get_ip_country() {
     
     # 使用 HTTPS 查询，避免国家代码在传输途中被篡改。
     if [[ -n "$ip" ]]; then
-        country=$(curl -sf --connect-timeout 3 "https://ipinfo.io/${ip}/country" 2>/dev/null)
+        country=$(curl -sf --connect-timeout 3 --max-time 5 "https://ipinfo.io/${ip}/country" 2>/dev/null)
     else
-        country=$(curl -sf --connect-timeout 3 "https://ipinfo.io/country" 2>/dev/null)
+        country=$(curl -sf --connect-timeout 3 --max-time 5 "https://ipinfo.io/country" 2>/dev/null)
     fi
     
     # 清理结果（去除空白字符）
@@ -5983,9 +5949,9 @@ check_domain_dns() {
     
     # 获取服务器公网IP
     if [[ $ip_type -eq 4 ]]; then
-        public_ip=$(get_ipv4)
+        get_ipv4 public_ip
     else
-        public_ip=$(get_ipv6)
+        get_ipv6 public_ip
     fi
     
     # 比较DNS解析IP与服务器IP
@@ -6419,7 +6385,8 @@ diagnose_certificate() {
     
     # DNS解析检查
     local resolved_ip=$(dig +short "$domain" 2>/dev/null | head -1)
-    local server_ip=$(get_ipv4)
+    local server_ip
+    get_ipv4 server_ip
     if [[ "$resolved_ip" == "$server_ip" ]]; then
         _ok "DNS解析正确: $domain -> $resolved_ip"
     else
@@ -7632,8 +7599,9 @@ get_acme_cert() {
     echo ""
     
     # 获取服务器IP用于错误提示
-    local server_ip=$(get_ipv4)
-    [[ -z "$server_ip" ]] && server_ip=$(get_ipv6)
+    local server_ip
+    get_ipv4 server_ip
+    [[ -n "$server_ip" ]] || get_ipv6 server_ip
     
     # 构建 reloadcmd（兼容 systemd 和 OpenRC）
     local reload_cmd="chmod 600 $cert_dir/server.key; chmod 644 $cert_dir/server.crt; chown root:root $cert_dir/server.key $cert_dir/server.crt; if command -v systemctl >/dev/null 2>&1; then systemctl restart vless-reality vless-singbox 2>/dev/null || true; elif command -v rc-service >/dev/null 2>&1; then rc-service vless-reality restart 2>/dev/null || true; rc-service vless-singbox restart 2>/dev/null || true; fi"
@@ -12842,8 +12810,9 @@ gen_tuic_server_config() {
     local cert_file="$tuic_cert_dir/server.crt"
     local key_file="$tuic_cert_dir/server.key"
     
-    local server_ip=$(get_ipv4)
-    [[ -z "$server_ip" ]] && server_ip=$(get_ipv6)
+    local server_ip
+    get_ipv4 server_ip
+    [[ -n "$server_ip" ]] || get_ipv6 server_ip
     [[ -z "$server_ip" ]] && server_ip="$sni"
     
     # TUIC 需要证书：检查 SNI 是否为用户自己的域名
@@ -14258,6 +14227,13 @@ _start_core_service() {
     [[ "$is_running" == "true" ]] && action_word="更新"
     
     _info "${action_word} ${process_name} 配置..."
+
+    if [[ "$service_name" == vless-reality ]]; then
+        _apply_xray_config start || return 1
+        svc enable "$service_name" 2>/dev/null
+        _ok "${process_name} 服务已${action_word} (协议: ${protocols//$'\n'/ })"
+        return 0
+    fi
 
     # 运行中的共享核心复用候选配置和失败回滚，校验完成前不停止代理。
     if [[ "$service_name" == vless-singbox && "$is_running" == true ]]; then
@@ -15841,7 +15817,8 @@ db_get_routing_rules() {
 
 # 序号与目标位置均从 1 开始；仅改变所选内核的优先级。
 db_move_routing_rule() {
-    local core="$1" from="$2" to="${3:-1}" displayed="${4:-}" snapshot entries order count
+    local core="$1" from="$2" to="${3:-1}" displayed="${4:-}" changes_file="${5:-}"
+    local snapshot entries order count changes
     [[ "$core" == xray || "$core" == singbox ]] || return 1
     [[ "$from" =~ ^[1-9][0-9]{0,8}$ && "$to" =~ ^[1-9][0-9]{0,8}$ ]] || return 1
     snapshot=$(cat "$DB_FILE") || return 1
@@ -15856,14 +15833,18 @@ db_move_routing_rule() {
         map(.key) | .[$from] as $selected | del(.[$from]) |
         .[:$to] + [$selected] + .[$to:]
     ' <<<"$entries") || return 1
+    changes=$(jq -c --arg core "$core" --argjson order "$order" '
+        (.routing_rules // []) as $before |
+        {before: $before, after: (reduce range(0; $order | length) as $i
+            ($before; .[$order[$i]].routing_priority[$core] = $i))}
+    ' <<<"$snapshot") || return 1
+    if [[ -n "$changes_file" ]]; then
+        printf '%s\n' "$changes" >"$changes_file" || return 1
+    fi
     # 加锁后再次校验列表，避免并发增删规则导致数组下标指向其他规则。
-    local expected
-    expected=$(jq '.routing_rules // []' <<<"$snapshot") || return 1
-    _db_apply --arg core "$core" --argjson order "$order" --argjson expected "$expected" '
-        if (.routing_rules // []) != $expected then error("routing rules changed; retry") else
-            reduce range(0; $order | length) as $i (.;
-                .routing_rules[$order[$i]].routing_priority[$core] = $i)
-        end'
+    _db_apply --argjson change "$changes" '
+        if (.routing_rules // []) != $change.before then error("routing rules changed; retry")
+        else .routing_rules = $change.after end'
 }
 
 # 数据库：检查规则是否存在
@@ -17513,56 +17494,48 @@ _del_routing_rule() {
     _pause
 }
 
-# 调整顺序只重载对应内核；失败时数据库和运行配置一起恢复。
-_apply_routing_rule_order() {
-    local core="$1" from="$2" to="${3:-1}" displayed="${4:-}" config rule_type snapshot
-    local had_config=false was_running=false restart_xray=false
+# 重载器负责恢复运行配置，排序失败时只撤销本次优先级变更。
+_apply_routing_rule_order() (
+    local core="$1" from="$2" to="${3:-1}" displayed="${4:-}" rule_type snapshot
     case "$core" in
-        xray) config="$CFG/config.json"; rule_type=ai-intl ;;
-        singbox) config="$CFG/singbox.json"; rule_type=singbox-ai ;;
+        xray) rule_type=ai-intl ;;
+        singbox) rule_type=singbox-ai ;;
         *) return 1 ;;
     esac
     snapshot=$(mktemp -d "$CFG/.routing-order.XXXXXX") || return 1
-    cp -p "$DB_FILE" "$snapshot/db.json" || { rm -rf "$snapshot"; return 1; }
-    if [[ -f "$config" ]]; then
-        cp -p "$config" "$snapshot/config.json" || { rm -rf "$snapshot"; return 1; }
-        had_config=true
-    fi
-    if [[ "$core" == xray ]] && svc status vless-reality >/dev/null 2>&1; then
-        was_running=true
-    fi
-    if ! db_move_routing_rule "$core" "$from" "$to" "$displayed"; then
-        rm -rf "$snapshot"
+    trap 'rm -rf "$snapshot"' EXIT
+    if ! db_move_routing_rule "$core" "$from" "$to" "$displayed" "$snapshot/change.json"; then
         _err "调整失败，请重新读取规则后再试"
         return 1
     fi
-    if _reload_ai_routing_core "$rule_type"; then
-        rm -rf "$snapshot"
-        return 0
-    fi
+    [[ -f "$snapshot/change.json" ]] || return 0
+    _reload_ai_routing_core "$rule_type" && return 0
 
-    # Sing-box 重载器自带服务回滚；Xray 需恢复写入过的新配置及服务。
-    if [[ "$was_running" == true ]] &&
-       { ! cmp -s "$snapshot/config.json" "$config" || ! svc status vless-reality >/dev/null 2>&1; }; then
-        restart_xray=true
-    fi
-    if ! cp -p "$snapshot/db.json" "$DB_FILE"; then
-        _err "数据库恢复失败，备份保留: $snapshot"
+    if ! _db_apply --arg core "$core" --slurpfile change "$snapshot/change.json" '
+        $change[0] as $change |
+        def comparable:
+            map(del(.routing_priority[if $core == "xray" then "singbox" else "xray" end]) |
+                if (.routing_priority // {}) == {} then del(.routing_priority) else . end);
+        if (.routing_rules | comparable) != ($change.after | comparable) then error("routing rules changed")
+        else .routing_rules |= [to_entries[] |
+            $change.before[.key] as $old | .value |
+            if ($old.routing_priority // {} | has($core)) then
+                .routing_priority[$core] = $old.routing_priority[$core]
+            else
+                del(.routing_priority[$core]) |
+                if .routing_priority != {} then .
+                elif ($old | has("routing_priority")) and ($old.routing_priority // {}) == {} then
+                    .routing_priority = $old.routing_priority
+                else del(.routing_priority) end
+            end]
+        end'; then
+        trap - EXIT
+        _err "规则已被其他操作修改或无法写入，排序回滚未提交，变更记录保留在 $snapshot"
         return 1
     fi
-    if [[ "$had_config" == true ]]; then
-        cp -p "$snapshot/config.json" "$config" || { _err "配置恢复失败，备份保留: $snapshot"; return 1; }
-    else
-        rm -f "$config" || return 1
-    fi
-    if [[ "$restart_xray" == true ]] && ! svc restart vless-reality; then
-        _err "Xray 服务恢复失败，备份保留: $snapshot"
-        return 1
-    fi
-    rm -rf "$snapshot"
-    _err "调整失败，已恢复原规则顺序和配置"
+    _err "调整失败，已恢复原规则顺序"
     return 1
-}
+)
 
 _reorder_routing_rules() {
     local core_choice core core_name protocols rules count rule idx choice target
@@ -17663,8 +17636,7 @@ _reload_ai_routing_core() {
 _regenerate_proxy_configs() {
     local xray_protocols=$(get_xray_protocols)
     if [[ -n "$xray_protocols" ]]; then
-        generate_xray_config
-        svc restart vless-reality 2>/dev/null
+        _apply_xray_config start || return 1
     fi
     
     local singbox_protocols=$(get_singbox_protocols)
@@ -18109,9 +18081,7 @@ setup_warp_ipv6_chain() {
     # 重新生成 Xray 配置
     local xray_protocols=$(get_xray_protocols)
     if [[ -n "$xray_protocols" ]]; then
-        svc stop vless-reality 2>/dev/null
-        generate_xray_config
-        svc start vless-reality 2>/dev/null
+        _apply_xray_config start || return 1
         _ok "Xray 配置已更新"
     fi
     
@@ -22094,15 +22064,7 @@ uninstall_specific_protocol() {
         local remaining_xray=$(get_xray_protocols)
         if [[ -n "$remaining_xray" ]]; then
             _info "重新生成 Xray 配置..."
-            svc stop vless-reality 2>/dev/null
-            rm -f "$CFG/config.json"
-            
-            if generate_xray_config; then
-                _ok "Xray 配置已更新"
-                svc start vless-reality
-            else
-                _err "Xray 配置生成失败"
-            fi
+            _apply_xray_config start || return 1
         else
             _info "没有其他 Xray 协议，停止 Xray 服务..."
             svc stop vless-reality 2>/dev/null
@@ -22780,10 +22742,7 @@ do_install_server() {
                         # 重新生成 Xray 配置
                         local remaining_xray=$(get_xray_protocols)
                         if [[ -n "$remaining_xray" ]]; then
-                            svc stop vless-reality 2>/dev/null
-                            rm -f "$CFG/config.json"
-                            generate_xray_config
-                            svc start vless-reality 2>/dev/null
+                            _apply_xray_config start || return 1
                         else
                             svc stop vless-reality 2>/dev/null
                             rm -f "$CFG/config.json"
@@ -25663,7 +25622,7 @@ gen_v2ray_sub() {
     local installed=$(get_installed_protocols)
     local links=""
     local ipv4 ipv6
-    IFS='|' read -r ipv4 ipv6 <<< "$(get_connection_addresses)"
+    IFS='|' read -r ipv4 ipv6 <<< "${1:-$(get_connection_addresses)}"
     
     # 获取地区代码
     local country_code=$(get_ip_country "$ipv4")
@@ -25774,7 +25733,7 @@ gen_v2ray_sub() {
 gen_clash_sub() {
     local installed=$(get_installed_protocols)
     local ipv4 ipv6
-    IFS='|' read -r ipv4 ipv6 <<< "$(get_connection_addresses)"
+    IFS='|' read -r ipv4 ipv6 <<< "${1:-$(get_connection_addresses)}"
     local proxies=""
     local proxy_names=""
     
@@ -26015,7 +25974,7 @@ EOF
 gen_surge_sub() {
     local installed=$(get_installed_protocols)
     local ipv4 ipv6
-    IFS='|' read -r ipv4 ipv6 <<< "$(get_connection_addresses)"
+    IFS='|' read -r ipv4 ipv6 <<< "${1:-$(get_connection_addresses)}"
     local proxies=""
     local proxy_names=""
     
@@ -26129,7 +26088,9 @@ EOF
 
 # 生成订阅文件
 generate_sub_files() {
-    local sub_uuid=$(get_sub_uuid)
+    local sub_uuid addresses
+    sub_uuid=$(get_sub_uuid) || return 1
+    addresses=$(get_connection_addresses) || return 1
     local sub_dir="$CFG/subscription/$sub_uuid"
     mkdir -p "$sub_dir"
     chmod 711 "$CFG" "$CFG/subscription" "$sub_dir"
@@ -26137,13 +26098,13 @@ generate_sub_files() {
     _info "生成订阅文件..."
     
     # V2Ray/通用订阅
-    gen_v2ray_sub > "$sub_dir/base64"
+    gen_v2ray_sub "$addresses" > "$sub_dir/base64"
     
     # Clash 订阅
-    gen_clash_sub > "$sub_dir/clash.yaml"
+    gen_clash_sub "$addresses" > "$sub_dir/clash.yaml"
     
     # Surge 订阅
-    gen_surge_sub > "$sub_dir/surge.conf"
+    gen_surge_sub "$addresses" > "$sub_dir/surge.conf"
     
     chmod 644 "$sub_dir"/*
     _ok "订阅文件已生成"
@@ -29133,6 +29094,10 @@ _set_user_expire_date() {
 # 更新 Xray/Sing-box 配置文件中的用户列表、用户级路由规则、链式代理和负载均衡并重载服务
 _regenerate_config() {
     local core="$1" proto="$2"
+    if [[ "$core" == xray ]]; then
+        [[ ! -f "$CFG/config.json" ]] || rebuild_and_reload_xray
+        return $?
+    fi
     local config_file=""
     local service_name=""
 
@@ -30090,6 +30055,9 @@ _configure_traffic_stats() {
             no_core) sync_result_text="核心未运行" ;;
             no_stats) sync_result_text="未读取到统计" ;;
             temp_error) sync_result_text="临时文件错误" ;;
+            write_error) sync_result_text="数据库写入失败，等待重试" ;;
+            query_error) sync_result_text="部分核心统计读取失败" ;;
+            quota_error) sync_result_text="配额处理失败，等待重试" ;;
             *) sync_result_text="暂无状态" ;;
         esac
         echo -e "  最后执行: ${G}${last_sync}${NC} (${sync_result_text})"
@@ -30818,8 +30786,8 @@ start_iperf3_server_menu() {
     fi
     sleep 1
     local server_ip
-    server_ip=$(get_ipv4)
-    [[ -z "$server_ip" ]] && server_ip=$(get_ipv6)
+    get_ipv4 server_ip
+    [[ -n "$server_ip" ]] || get_ipv6 server_ip
     _ok "iPerf3 服务端已启动: ${listen_host}:${listen_port}"
     echo -e "  ${Y}后台运行中${NC}，不会在按回车后自动停止。"
     echo ""
@@ -31296,7 +31264,7 @@ dispatch_cli() {
     --sync-traffic)
         # 静默模式：用于定时任务
         check_root
-        init_db
+        init_db || exit 1
         echo "[$(date '+%Y-%m-%d %H:%M:%S')] 开始同步流量数据"
         if sync_all_user_traffic "true"; then
             sync_status=$(jq -r '.meta.last_traffic_sync_status // "unknown"' "$DB_FILE" 2>/dev/null)
@@ -31351,17 +31319,19 @@ dispatch_cli() {
         install_expire_check_cron
         exit 0
         ;;
-    --update-dev)
-        # 从 dev 分支检查并安装测试版脚本。
+    update|--update-dev)
+        local channel=stable
+        [[ "$1" != --update-dev ]] || channel=dev
         check_root
         init_log
-        do_update dev
+        do_update "$channel"
         exit $?
         ;;
     --help|-h)
-        echo "用法: $0 [选项]"
+        echo "用法: $0 [命令或选项]"
         echo ""
-        echo "选项:"
+        echo "命令和选项:"
+        echo "  update               从 main 分支检查并升级稳定版脚本"
         echo "  --update-dev         从 dev 分支检查并升级测试版脚本"
         echo "  --sync-traffic       同步流量数据到数据库 (用于定时任务)"
         echo "  --show-traffic       显示实时流量统计"

@@ -118,3 +118,31 @@ grep -qx 'echo stable' "$current"
     if (do_update dev); then exit 1; fi
 )
 printf '%s\n' 'ok - failed updates roll back content/permissions and CLI propagates channel/failure'
+
+(
+    check_root() { :; }; init_log() { :; }
+    (dispatch_cli --help) >"$TMP/help"
+    grep -q '^  update .*main' "$TMP/help"
+
+    reset_scripts
+    printf '%s\n' '#!/bin/bash' "readonly VERSION=\"${VERSION}.1\"" 'echo newer' >"$remote"
+    (dispatch_cli update) <<<'' >/dev/null
+    [[ "$(<"$TMP/version-ref")" == main && "$(<"$TMP/update-ref")" == main ]]
+    cmp "$remote" "$current"
+    cmp "$remote" "$system"
+    grep -qx 'echo stable' "${current}.bak"
+
+    reset_scripts
+    (dispatch_cli update) </dev/null >/dev/null
+    grep -qx 'echo stable' "$current"
+    [[ ! -e "${current}.bak" ]]
+
+    _get_latest_script_version() { printf '%s\n' "$VERSION"; }
+    (dispatch_cli update) </dev/null >/dev/null
+    grep -qx 'echo stable' "$current"
+    [[ ! -e "${current}.bak" ]]
+
+    _get_latest_script_version() { :; }
+    if (dispatch_cli update) >/dev/null; then exit 1; else [[ $? -eq 1 ]]; fi
+)
+printf '%s\n' 'ok - vless update checks main, confirms updates and preserves CLI exit status'

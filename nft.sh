@@ -3,6 +3,7 @@
 # nftables 端口转发管理工具 v1.2
 # 交互式管理 DNAT 端口转发规则
 #
+umask 077
 
 # ============== 常量定义 ==============
 CONF_DIR="/etc/nftables.d"
@@ -184,13 +185,18 @@ dest_still_used() {
 # 参数: $1=本机监听端口  $2=目标IP  $3=目标端口
 firewall_open_port() {
     local lport="$1" dest_ip="$2" dport="$3"
+    local failed=false
 
     # firewalld 优先：如果 firewalld 在运行，只用 firewall-cmd，不碰 iptables
     # （firewalld 可能以 iptables 为后端，手动插 iptables 规则会被 reload 冲掉）
     if systemctl is-active --quiet firewalld 2>/dev/null; then
-        firewall-cmd --add-port="${lport}/tcp" --permanent >/dev/null 2>&1 || true
-        firewall-cmd --add-port="${lport}/udp" --permanent >/dev/null 2>&1 || true
-        firewall-cmd --reload >/dev/null 2>&1 || true
+        firewall-cmd --add-port="${lport}/tcp" --permanent >/dev/null 2>&1 || failed=true
+        firewall-cmd --add-port="${lport}/udp" --permanent >/dev/null 2>&1 || failed=true
+        firewall-cmd --reload >/dev/null 2>&1 || failed=true
+        if [[ "$failed" == true ]]; then
+            warn "firewalld 放行端口 ${lport} 失败或仅部分生效。"
+            return 1
+        fi
         info "已在 firewalld 中放行端口 ${lport} (tcp+udp)。"
         log_action "firewalld 放行端口 ${lport}"
         return
@@ -199,11 +205,15 @@ firewall_open_port() {
     # UFW: Ubuntu 小白最常见的防火墙
     if command -v ufw &>/dev/null && ufw status 2>/dev/null | grep -qw "active"; then
         # INPUT: 放行进入本机的流量
-        ufw allow "${lport}/tcp" >/dev/null 2>&1 || true
-        ufw allow "${lport}/udp" >/dev/null 2>&1 || true
+        ufw allow "${lport}/tcp" >/dev/null 2>&1 || failed=true
+        ufw allow "${lport}/udp" >/dev/null 2>&1 || failed=true
         # FORWARD: ufw allow 只管 INPUT，转发流量需要 route allow
-        ufw route allow proto tcp to "${dest_ip}" port "${dport}" >/dev/null 2>&1 || true
-        ufw route allow proto udp to "${dest_ip}" port "${dport}" >/dev/null 2>&1 || true
+        ufw route allow proto tcp to "${dest_ip}" port "${dport}" >/dev/null 2>&1 || failed=true
+        ufw route allow proto udp to "${dest_ip}" port "${dport}" >/dev/null 2>&1 || failed=true
+        if [[ "$failed" == true ]]; then
+            warn "UFW 放行端口 ${lport} 失败或仅部分生效。"
+            return 1
+        fi
         info "已在 UFW 中放行端口 ${lport} 及转发到 ${dest_ip}:${dport} (tcp+udp)。"
         log_action "UFW 放行端口 ${lport} 转发到 ${dest_ip}:${dport}"
         return
@@ -213,17 +223,21 @@ firewall_open_port() {
     if has_iptables; then
         # INPUT 链: 放行进入本机的流量（匹配 DNAT 前的本机端口）
         iptables -C INPUT -p tcp --dport "${lport}" -j ACCEPT 2>/dev/null || \
-            iptables -I INPUT -p tcp --dport "${lport}" -j ACCEPT 2>/dev/null || true
+            iptables -I INPUT -p tcp --dport "${lport}" -j ACCEPT 2>/dev/null || failed=true
         iptables -C INPUT -p udp --dport "${lport}" -j ACCEPT 2>/dev/null || \
-            iptables -I INPUT -p udp --dport "${lport}" -j ACCEPT 2>/dev/null || true
+            iptables -I INPUT -p udp --dport "${lport}" -j ACCEPT 2>/dev/null || failed=true
         # FORWARD 链: DNAT 后包的目的地已改写为 dest_ip:dport，需按此匹配
         iptables -C FORWARD -d "${dest_ip}" -p tcp --dport "${dport}" -j ACCEPT 2>/dev/null || \
-            iptables -I FORWARD -d "${dest_ip}" -p tcp --dport "${dport}" -j ACCEPT 2>/dev/null || true
+            iptables -I FORWARD -d "${dest_ip}" -p tcp --dport "${dport}" -j ACCEPT 2>/dev/null || failed=true
         iptables -C FORWARD -d "${dest_ip}" -p udp --dport "${dport}" -j ACCEPT 2>/dev/null || \
-            iptables -I FORWARD -d "${dest_ip}" -p udp --dport "${dport}" -j ACCEPT 2>/dev/null || true
+            iptables -I FORWARD -d "${dest_ip}" -p udp --dport "${dport}" -j ACCEPT 2>/dev/null || failed=true
         # FORWARD 链: 放行回程已建立连接的包（DNAT 转发场景标配）
         iptables -C FORWARD -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT 2>/dev/null || \
-            iptables -I FORWARD -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT 2>/dev/null || true
+            iptables -I FORWARD -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT 2>/dev/null || failed=true
+        if [[ "$failed" == true ]]; then
+            warn "iptables 放行端口 ${lport} 失败或仅部分生效。"
+            return 1
+        fi
         info "已在 iptables 中放行: INPUT ${lport}, FORWARD → ${dest_ip}:${dport} (tcp+udp)。"
         log_action "iptables 放行 INPUT:${lport} FORWARD:${dest_ip}:${dport}"
         if ! try_persist_iptables; then
@@ -233,28 +247,37 @@ firewall_open_port() {
     fi
 }
 
-# 参数: $1=本机监听端口  $2=目标IP  $3=目标端口  $4=是否跳过共享检查("force" 表示强制删除)
+# 参数: $1=本机监听端口  $2=目标IP  $3=目标端口
 firewall_close_port() {
-    local lport="$1" dest_ip="$2" dport="$3" force="${4:-}"
+    local lport="$1" dest_ip="$2" dport="$3"
+    local failed=false
 
     # firewalld
     if systemctl is-active --quiet firewalld 2>/dev/null; then
-        firewall-cmd --remove-port="${lport}/tcp" --permanent >/dev/null 2>&1 || true
-        firewall-cmd --remove-port="${lport}/udp" --permanent >/dev/null 2>&1 || true
-        firewall-cmd --reload >/dev/null 2>&1 || true
+        firewall-cmd --remove-port="${lport}/tcp" --permanent >/dev/null 2>&1 || failed=true
+        firewall-cmd --remove-port="${lport}/udp" --permanent >/dev/null 2>&1 || failed=true
+        firewall-cmd --reload >/dev/null 2>&1 || failed=true
+        if [[ "$failed" == true ]]; then
+            warn "firewalld 清理端口 ${lport} 失败或仅部分生效。"
+            return 1
+        fi
         info "已从 firewalld 中移除端口 ${lport} 的放行规则。"
         log_action "firewalld 移除端口 ${lport}"
         return
     fi
 
-    # UFW（用 yes 管道防止 ufw delete 交互询问卡住脚本）
+    # UFW
     if command -v ufw &>/dev/null && ufw status 2>/dev/null | grep -qw "active"; then
-        yes | ufw delete allow "${lport}/tcp" >/dev/null 2>&1 || true
-        yes | ufw delete allow "${lport}/udp" >/dev/null 2>&1 || true
+        ufw --force delete allow "${lport}/tcp" >/dev/null 2>&1 || failed=true
+        ufw --force delete allow "${lport}/udp" >/dev/null 2>&1 || failed=true
         # route 规则按目标匹配，只有在没有其他规则共享同一目标时才删除
-        if [[ "$force" == "force" ]] || ! dest_still_used "$dest_ip" "$dport" "$lport"; then
-            yes | ufw route delete allow proto tcp to "${dest_ip}" port "${dport}" >/dev/null 2>&1 || true
-            yes | ufw route delete allow proto udp to "${dest_ip}" port "${dport}" >/dev/null 2>&1 || true
+        if ! dest_still_used "$dest_ip" "$dport" "$lport"; then
+            ufw --force route delete allow proto tcp to "${dest_ip}" port "${dport}" >/dev/null 2>&1 || failed=true
+            ufw --force route delete allow proto udp to "${dest_ip}" port "${dport}" >/dev/null 2>&1 || failed=true
+        fi
+        if [[ "$failed" == true ]]; then
+            warn "UFW 清理端口 ${lport} 失败或仅部分生效。"
+            return 1
         fi
         info "已从 UFW 中移除端口 ${lport} 的放行规则。"
         log_action "UFW 移除端口 ${lport}"
@@ -264,12 +287,17 @@ firewall_close_port() {
     # iptables
     if has_iptables; then
         # INPUT 链: 总是删除（lport 是唯一的）
-        iptables -D INPUT -p tcp --dport "${lport}" -j ACCEPT 2>/dev/null || true
-        iptables -D INPUT -p udp --dport "${lport}" -j ACCEPT 2>/dev/null || true
+        iptables -D INPUT -p tcp --dport "${lport}" -j ACCEPT 2>/dev/null || failed=true
+        iptables -D INPUT -p udp --dport "${lport}" -j ACCEPT 2>/dev/null || failed=true
         # FORWARD 链: 只有在没有其他规则共享同一 dest_ip:dport 时才删除
-        if [[ "$force" == "force" ]] || ! dest_still_used "$dest_ip" "$dport" "$lport"; then
-            iptables -D FORWARD -d "${dest_ip}" -p tcp --dport "${dport}" -j ACCEPT 2>/dev/null || true
-            iptables -D FORWARD -d "${dest_ip}" -p udp --dport "${dport}" -j ACCEPT 2>/dev/null || true
+        if ! dest_still_used "$dest_ip" "$dport" "$lport"; then
+            iptables -D FORWARD -d "${dest_ip}" -p tcp --dport "${dport}" -j ACCEPT 2>/dev/null || failed=true
+            iptables -D FORWARD -d "${dest_ip}" -p udp --dport "${dport}" -j ACCEPT 2>/dev/null || failed=true
+        fi
+        if [[ "$failed" == true ]]; then
+            try_persist_iptables || true
+            warn "iptables 清理端口 ${lport} 失败或仅部分生效。"
+            return 1
         fi
         # 注意: 不删除 ESTABLISHED,RELATED 规则，它是通用规则，其他转发可能还需要
         info "已从 iptables 中移除: INPUT ${lport}, FORWARD → ${dest_ip}:${dport}。"
@@ -343,8 +371,9 @@ NFTCONF
     fi
 
     # 如果转发配置文件不存在，创建初始结构
-    if [[ ! -f "${CONF_FILE}" ]]; then
-        write_conf_file || return 1
+    if [[ "${1:-}" != skip-rules && ! -f "${CONF_FILE}" ]]; then
+        RULES=()
+        reload_rules update || return 1
     fi
 }
 
@@ -368,18 +397,16 @@ load_rules() {
 }
 
 write_conf_file() {
-    local local_ip
-    local_ip=$(get_local_ip)
-
-    if [[ -z "$local_ip" ]]; then
+    local output="$1" local_ip="127.0.0.1"
+    if (( ${#RULES[@]} > 0 )); then
+        local_ip=$(get_local_ip)
+    fi
+    if ! validate_ip "$local_ip"; then
         err "无法获取本机 IP 地址，请检查网络配置。"
         return 1
     fi
 
-    # 先写入临时文件，成功后原子替换，避免写到一半断电导致配置损坏
-    local tmp_file="${CONF_FILE}.tmp.$$"
-
-    cat > "${tmp_file}" <<EOF
+    cat > "$output" <<EOF || return 1
 #!/usr/sbin/nft -f
 
 # --- 本机 IP（自动获取，用于 SNAT 回源）
@@ -394,7 +421,7 @@ EOF
     local rule lport dip dport
     for rule in "${RULES[@]}"; do
         IFS='|' read -r lport dip dport <<< "$rule"
-        cat >> "${tmp_file}" <<EOF
+        cat >> "$output" <<EOF || return 1
 
         # 转发: 本机:${lport} -> ${dip}:${dport}
         tcp dport ${lport} dnat to ${dip}:${dport}
@@ -402,7 +429,7 @@ EOF
 EOF
     done
 
-    cat >> "${tmp_file}" <<EOF
+    cat >> "$output" <<EOF || return 1
     }
 
     # --- POSTROUTING (SNAT) ---
@@ -412,7 +439,7 @@ EOF
 
     for rule in "${RULES[@]}"; do
         IFS='|' read -r lport dip dport <<< "$rule"
-        cat >> "${tmp_file}" <<EOF
+        cat >> "$output" <<EOF || return 1
 
         # 回源: 发往 ${dip}:${dport} 的已 DNAT 流量, SNAT 为本机 IP
         ip daddr ${dip} tcp dport ${dport} ct status dnat snat to \$LOCAL_IP
@@ -420,29 +447,44 @@ EOF
 EOF
     done
 
-    cat >> "${tmp_file}" <<EOF
+    cat >> "$output" <<EOF
     }
 }
 EOF
 
-    # 原子替换
-    mv -f "${tmp_file}" "${CONF_FILE}" 2>/dev/null || {
-        err "无法写入配置文件 ${CONF_FILE}"
-        rm -f "${tmp_file}" 2>/dev/null || true
-        return 1
-    }
 }
 
-# ============== 重新加载规则 ==============
-reload_rules() {
-    nft flush table ip "${TABLE_NAME}" 2>/dev/null || true
-    nft delete table ip "${TABLE_NAME}" 2>/dev/null || true
-    if ! nft -f "${CONF_FILE}"; then
-        err "加载配置文件失败，请检查 ${CONF_FILE}"
+# 只替换本工具的表。候选规则生效后才发布持久化配置。
+reload_rules() (
+    local mode="${1:-restore}" work candidate="${CONF_FILE}"
+    work=$(mktemp -d "${CONF_DIR}/.port-forward.XXXXXX") || return 1
+    trap 'rm -rf "$work"' EXIT
+    if [[ "$mode" == update ]]; then
+        candidate="$work/candidate"
+        write_conf_file "$candidate" || return 1
+    fi
+
+    : >"$work/apply" || return 1
+    printf 'delete table ip %s\n' "$TABLE_NAME" >"$work/restore" || return 1
+    if nft list table ip "$TABLE_NAME" >"$work/previous" 2>/dev/null; then
+        printf 'delete table ip %s\n' "$TABLE_NAME" >"$work/apply" || return 1
+        cat "$work/previous" >>"$work/restore" || return 1
+    fi
+    if ! cat "$candidate" >>"$work/apply" ||
+       ! nft -c -f "$work/apply" || ! nft -f "$work/apply"; then
+        err "候选规则校验或加载失败，原运行规则和配置已保留。"
         return 1
     fi
-    return 0
-}
+    if [[ "$mode" == update ]] && ! mv -f "$candidate" "$CONF_FILE"; then
+        if nft -f "$work/restore"; then
+            err "持久化配置失败，已恢复原运行规则。"
+        else
+            trap - EXIT
+            err "持久化和运行规则恢复均失败，恢复文件保留在 $work。"
+        fi
+        return 1
+    fi
+)
 
 # ============== 确保 nftables 当前运行并开机自启 ==============
 ensure_nftables_service() {
@@ -787,8 +829,8 @@ do_install() {
         warn "已有的配置文件将被备份（重命名为 .bak）。"
         read -rp "是否继续？[y/N]: " confirm
         if [[ ! "$confirm" =~ ^[Yy]$ ]]; then
-            info "已取消，退出脚本。"
-            exit 0
+            info "已取消安装。"
+            return 0
         fi
 
         # 备份已有配置文件（重命名，不删除）
@@ -807,18 +849,13 @@ do_install() {
             done
         fi
 
-        # 清空当前运行中的规则
-        nft flush ruleset 2>/dev/null || true
-        info "已清空当前 nftables 规则集。"
-        log_action "清空已有配置并由脚本接管 (备份时间戳: ${ts})"
-
         enable_ip_forward
         enable_bbr_fq
         check_firewall_status
-        init_conf
+        init_conf || return 1
 
         # 加载主配置（flush + include），验证整条配置链路
-        if ! nft -f "${MAIN_CONF}"; then
+        if ! nft -c -f "${MAIN_CONF}" || ! nft -f "${MAIN_CONF}"; then
             err "加载 ${MAIN_CONF} 失败，请检查配置。"
             return
         fi
@@ -870,7 +907,7 @@ do_install() {
     enable_ip_forward
     enable_bbr_fq
     check_firewall_status
-    init_conf
+    init_conf || return 1
     # 先写好配置，再启用服务，确保服务启动时直接加载我们的配置
     if systemctl enable --now nftables 2>/dev/null; then
         info "已启用 nftables 服务。"
@@ -918,21 +955,14 @@ do_add() {
         return
     fi
 
-    init_conf || return
+    init_conf skip-rules || return
     enable_ip_forward
     load_rules
-
-    local local_ip
-    local_ip=$(get_local_ip)
-    if [[ -z "$local_ip" ]]; then
-        err "无法获取本机 IP 地址，请检查网络配置。"
-        return
-    fi
 
     # 输入本机端口
     local lport
     while true; do
-        read -rp "请输入本机监听端口 (1-65535): " lport
+        read -rp "请输入本机监听端口 (1-65535): " lport || return 1
         if validate_port "$lport"; then
             break
         fi
@@ -958,7 +988,7 @@ do_add() {
     # 输入目标 IP
     local dip
     while true; do
-        read -rp "请输入目标 IP 地址: " dip
+        read -rp "请输入目标 IP 地址: " dip || return 1
         if validate_ip "$dip"; then
             break
         fi
@@ -968,7 +998,7 @@ do_add() {
     # 输入目标端口
     local dport
     while true; do
-        read -rp "请输入目标端口 (1-65535) [默认: ${lport}]: " dport
+        read -rp "请输入目标端口 (1-65535) [默认: ${lport}]: " dport || return 1
         dport="${dport:-$lport}"
         if validate_port "$dport"; then
             break
@@ -980,7 +1010,7 @@ do_add() {
     echo ""
     echo "即将添加转发规则:"
     echo "  本机端口 ${lport} (tcp+udp) → ${dip}:${dport}"
-    read -rp "确认添加？[Y/n]: " confirm
+    read -rp "确认添加？[Y/n]: " confirm || return 1
     if [[ "$confirm" =~ ^[Nn]$ ]]; then
         info "已取消。"
         return
@@ -989,21 +1019,16 @@ do_add() {
     # 备份并写入
     backup_conf
     RULES+=("${lport}|${dip}|${dport}")
-    if ! write_conf_file; then
-        return
-    fi
-
-    # 先确保系统服务已启用；若服务刚启动，它会从持久化配置加载最新规则。
+    reload_rules update || return 1
     ensure_nftables_service || true
-
-    if reload_rules; then
-        firewall_open_port "$lport" "$dip" "$dport"
-        info "转发规则添加成功: ${lport} → ${dip}:${dport}"
-        log_action "新增转发: ${lport} -> ${dip}:${dport}"
-        info "若转发不通，请使用菜单中的【诊断/自检】排查。"
-    else
-        err "规则加载失败，请检查配置。"
+    if ! firewall_open_port "$lport" "$dip" "$dport"; then
+        warn "转发规则已加载，防火墙放行仍需检查。"
+        log_action "新增转发: ${lport} -> ${dip}:${dport}，防火墙放行失败"
+        return 1
     fi
+    info "转发规则添加成功: ${lport} → ${dip}:${dport}"
+    log_action "新增转发: ${lport} -> ${dip}:${dport}"
+    info "若转发不通，请使用菜单中的【诊断/自检】排查。"
 }
 
 # ====================================================
@@ -1056,7 +1081,7 @@ do_delete() {
 
     echo "即将删除转发规则:"
     echo "  本机端口 ${lport} (tcp+udp) → ${dip}:${dport}"
-    read -rp "确认删除？[Y/n]: " confirm
+    read -rp "确认删除？[Y/n]: " confirm || return 1
     if [[ "$confirm" =~ ^[Nn]$ ]]; then
         info "已取消。"
         return
@@ -1067,18 +1092,14 @@ do_delete() {
     unset 'RULES[$((choice-1))]'
     RULES=("${RULES[@]}")
 
-    if ! write_conf_file; then
-        return
+    reload_rules update || return 1
+    if ! firewall_close_port "$lport" "$dip" "$dport"; then
+        warn "转发规则已删除，防火墙放行仍需检查。"
+        log_action "删除转发: ${lport} -> ${dip}:${dport}，防火墙清理失败"
+        return 1
     fi
-
-    if reload_rules; then
-        # nft 规则已成功更新后，再清理防火墙放行（RULES 已移除该条，dest_still_used 能正确判断）
-        firewall_close_port "$lport" "$dip" "$dport"
-        info "转发规则已删除: ${lport} → ${dip}:${dport}"
-        log_action "删除转发: ${lport} -> ${dip}:${dport}"
-    else
-        err "规则加载失败，请检查配置。"
-    fi
+    info "转发规则已删除: ${lport} → ${dip}:${dport}"
+    log_action "删除转发: ${lport} -> ${dip}:${dport}"
 }
 
 # ====================================================
@@ -1107,25 +1128,47 @@ do_clear_all() {
 
     backup_conf
 
-    # 先清理所有防火墙规则（清空场景用 force，无需检查共享）
-    local rule lport dip dport
-    for rule in "${RULES[@]}"; do
-        IFS='|' read -r lport dip dport <<< "$rule"
-        firewall_close_port "$lport" "$dip" "$dport" "force"
-    done
-
+    local -a previous_rules=("${RULES[@]}")
     RULES=()
-    if ! write_conf_file; then
-        return
-    fi
+    reload_rules update || return 1
 
-    if reload_rules; then
-        info "所有转发规则已清空。"
-        log_action "清空所有转发规则"
-    else
-        err "规则加载失败，请检查配置。"
+    local rule lport dip dport failed=false i
+    # 逐条移除，仍有相同目标的规则时保留共享的 FORWARD 放行。
+    RULES=("${previous_rules[@]}")
+    for i in "${!RULES[@]}"; do
+        rule="${RULES[$i]}"
+        unset 'RULES[i]'
+        IFS='|' read -r lport dip dport <<< "$rule"
+        firewall_close_port "$lport" "$dip" "$dport" || failed=true
+    done
+    if [[ "$failed" == true ]]; then
+        warn "转发规则已清空，部分防火墙放行仍需检查。"
+        log_action "清空所有转发规则，部分防火墙清理失败"
+        return 1
     fi
+    info "所有转发规则已清空。"
+    log_action "清空所有转发规则"
 }
+
+# 串行读取、修改和应用规则，防止两个管理会话覆盖彼此的修改。
+with_rules_lock() (
+    local lock_file="$CONF_DIR/.port-forward.lock" lock_fd
+    mkdir -p "$CONF_DIR" || return 1
+    if command -v flock >/dev/null 2>&1; then
+        exec {lock_fd}>"$lock_file" || return 1
+        if ! flock -w 5 "$lock_fd"; then
+            err "另一个会话正在修改转发规则。"
+            return 1
+        fi
+    else
+        if ! mkdir "$lock_file.d" 2>/dev/null; then
+            err "无法取得转发规则锁 $lock_file.d。"
+            return 1
+        fi
+        trap 'rmdir "$lock_file.d"' EXIT
+    fi
+    "$@"
+)
 
 # ====================================================
 # 主菜单
@@ -1146,18 +1189,18 @@ main_menu() {
         echo "  6) 诊断/自检"
         echo "  7) 退出"
         echo "========================================"
-        read -rp "请选择操作 [1-7]: " choice
+        read -rp "请选择操作 [1-7]: " choice || return 0
 
         case "$choice" in
-            1) do_install ;;
+            1) with_rules_lock do_install ;;
             2)
                 do_list
                 # 列表是纯输出操作；等待确认，避免主菜单立即重绘造成“无反应”的错觉。
                 pause_menu
                 ;;
-            3) do_add ;;
-            4) do_delete ;;
-            5) do_clear_all ;;
+            3) with_rules_lock do_add ;;
+            4) with_rules_lock do_delete ;;
+            5) with_rules_lock do_clear_all ;;
             6) do_diagnose ;;
             7)
                 info "再见！"
@@ -1173,5 +1216,7 @@ main_menu() {
 # ============== 入口 ==============
 check_root
 install_shortcut
-repair_startup_state
+if [[ -f "$CONF_FILE" ]]; then
+    with_rules_lock repair_startup_state
+fi
 main_menu

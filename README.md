@@ -18,12 +18,22 @@ vless
 
 未手动排序时保留默认顺序；手动排序后，新建或覆盖的规则排在已排序规则之后，可再次调整位置。GeoSite/GeoIP 等由同一规则生成的匹配项整体移动。“所有流量”也可以前移，会覆盖其后符合相同 IP 版本的分流规则。此处排序作用于分流规则之间，系统保护、Sing-box 嗅探和用户专属路由保留原有优先级。Mihomo 当前仅支持一条 AI 分流规则，无需排序。
 
+Xray 会先校验完整候选配置，再替换 `/etc/vless-reality/config.json`。运行中的服务重启或监听检查失败时，脚本恢复上一份配置并尝试恢复服务。分流排序失败时只撤销本次优先级变更，保留同时写入的流量数据和另一内核的排序。
+
+流量同步将同一批用户计数一次写入数据库。写入失败时，已读取的计数保存在 `/etc/vless-reality/.traffic-pending.*`，下一次同步会自动重试。流量设置菜单会显示最近的失败状态，`vless --sync-traffic` 会在统计查询、入库或配额处理失败时返回非零状态。生成通用、Clash 和 Surge 订阅时共用同一次公网地址探测。
+
 ## 脚本更新渠道
 
 在主菜单选择“检查脚本更新”后，可选择：
 
 - 稳定版：跟随 `main` 分支，按发布版本升级（默认）。
 - 测试版：跟随 `dev` 分支；即使版本号相同，只要脚本内容有变化也可以升级。
+
+已安装用户可以直接检查稳定版，发现新版本后按提示确认更新。
+
+```bash
+vless update
+```
 
 仓库发布 `dev` 分支后，已安装用户可直接检查并升级测试版：
 
@@ -54,6 +64,8 @@ chmod +x nft.sh
 ```bash  
 nftm
 ```
+
+新增、删除和清空转发都先校验候选规则，再一次替换脚本管理的表。校验或加载失败会保留原规则与磁盘配置。持久化写入失败时，脚本尝试恢复原运行规则。UFW、firewalld 或 iptables 操作失败时会单独提示。
 
 ## VLESS+Vision+REALITY 核心选择
 
@@ -137,6 +149,15 @@ bash tests/test-runtime-config.sh
 bash tests/test-service-restart.sh
 # 分内核排序、置顶/指定位置、生成顺序、重载隔离与失败回滚
 bash tests/test-routing-order.sh
+# Xray 候选配置校验、服务恢复和多端口配置
+bash tests/test-xray-config.sh
+# 可选：使用真实 Xray 校验候选配置（只写入临时日志，不启动监听）
+VLESS_TEST_XRAY_BIN=/path/to/xray bash tests/test-xray-config.sh
+# 流量批次重试、防重复累计与订阅地址复用
+bash tests/test-traffic-sync.sh
+bash tests/test-subscription-addresses.sh
+# nftables 事务、持久化回滚和防火墙错误（模拟命令）
+bash tests/test-nft-transaction.sh
 # 可选：使用真实 Sing-box 校验排序后的候选配置（不启动服务）
 VLESS_TEST_SINGBOX_BIN=/usr/bin/sing-box bash tests/test-routing-order.sh
 # 可选：VLESS 使用已有 Sing-box 1.14+ 执行真实配置校验（不启动监听）

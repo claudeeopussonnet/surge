@@ -113,7 +113,11 @@ printf '%s\n' 'ok - preset names, all/core filtering and Xray-only chain isolati
     # builder and production log directory creation are replaced.
     get_xray_protocols() { printf '%s\n' vless; }
     db_migrate_reality_fallback_limits() { :; }
-    add_xray_inbound_v2() { :; }
+    db_protocol_configs() { printf '%s\n' '{}'; }
+    add_xray_inbound_v2() {
+        jq '.inbounds += [{tag:"fixture"}]' "$3" >"$3.fixture" && mv "$3.fixture" "$3"
+    }
+    xray() { [[ "$1 $2 $3" == 'run -test -c' && -s "$4" ]]; }
     mkdir() {
         [[ "$*" != '-p /var/log/xray' ]] || return 0
         command mkdir "$@"

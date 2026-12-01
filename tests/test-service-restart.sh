@@ -141,6 +141,7 @@ printf '%s\n' 'ok - EOF and incomplete input do not stop services; explicit stop
 
 fixture
 generate_xray_config() { printf 'generate-xray|%s\n' "$RUNNING" >>"$TMP/events"; }
+_wait_for_xray_ready() { [[ "$RUNNING" == true ]]; }
 _start_core_service vless-reality xray vless generate_xray_config >"$TMP/output" 2>&1
 [[ "$RUNNING" == true ]]
 grep -qx 'restart|vless-reality' "$TMP/events"
